@@ -74,6 +74,21 @@ router.post('/', upload.single('file'), async (req, res, next) => {
           quality: 'auto'
         }
       ]
+    } else if (folderParam === 'tracking-stickers') {
+      // Small courier tracking number sticker photo: separate dir, compact size & eco quality
+      folder = 'ceyraa_tracking_stickers'
+      const cleanOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '')
+      publicId = `tracking_${cleanOrderId}_${Date.now()}`
+      resourceType = 'image'
+      outputFormat = 'webp'
+      transformation = [
+        {
+          width: 800,
+          height: 800,
+          crop: 'limit',
+          quality: 'auto:eco'
+        }
+      ]
     } else if (folderParam === 'size-charts') {
       // Size Chart diagram or photo: preserve original dimensions and resolution without cropping
       folder = 'ceyraa_size_charts'
