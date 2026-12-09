@@ -6,7 +6,31 @@ const COLLECTION = 'customer_orders'
 function cleanDoc(doc: any): CustomerOrder | null {
   if (!doc) return null
   const { _id, ...rest } = doc
-  return rest as CustomerOrder
+  const itemsTotal = (rest.items || []).reduce(
+    (acc: number, item: any) => acc + item.quantity * item.price,
+    0
+  )
+  const deliveryCost = rest.deliveryCost && rest.deliveryCost > 0 ? rest.deliveryCost : 0
+  const isAlreadyPaid = Boolean(rest.isAlreadyPaid)
+  const totalAmount =
+    isAlreadyPaid && rest.totalAmount === 0
+      ? itemsTotal + deliveryCost
+      : typeof rest.totalAmount === 'number'
+        ? rest.totalAmount
+        : itemsTotal + deliveryCost
+  const totalPayable = isAlreadyPaid
+    ? 0
+    : typeof rest.totalPayable === 'number'
+      ? rest.totalPayable
+      : totalAmount
+
+  return {
+    ...rest,
+    deliveryCost,
+    isAlreadyPaid,
+    totalAmount,
+    totalPayable
+  } as CustomerOrder
 }
 
 export type CustomerOrdersFilter = {
@@ -82,19 +106,29 @@ export async function getNextCustomerOrderId(): Promise<string> {
 }
 
 export async function createCustomerOrder(
-  data: Omit<CustomerOrder, 'id' | 'createdAt' | 'totalAmount'> & {
+  data: Omit<CustomerOrder, 'id' | 'createdAt' | 'totalAmount' | 'totalPayable'> & {
     id?: string
     createdAt?: string
+    totalPayable?: number
   }
 ): Promise<CustomerOrder> {
   const collection = await getCollection(COLLECTION)
   const nextId = data.id || (await getNextCustomerOrderId())
-  const totalAmount = (data.items || []).reduce((acc, item) => acc + item.quantity * item.price, 0)
+  const itemsTotal = (data.items || []).reduce((acc, item) => acc + item.quantity * item.price, 0)
+  const deliveryCost = data.deliveryCost && data.deliveryCost > 0 ? data.deliveryCost : 0
+  const isAlreadyPaid = Boolean(data.isAlreadyPaid)
+  const totalAmount = itemsTotal + deliveryCost
+  const totalPayable = isAlreadyPaid ? 0 : totalAmount
 
   const newOrder: CustomerOrder = {
     ...data,
+    deliveryCost,
+    isAlreadyPaid,
+    trackingImageUrl: data.trackingImageUrl || undefined,
+    trackingImagePublicId: data.trackingImagePublicId || undefined,
     id: nextId,
     totalAmount,
+    totalPayable,
     createdAt: data.createdAt || new Date().toISOString()
   }
 
@@ -108,15 +142,53 @@ export async function updateCustomerOrder(
 ): Promise<CustomerOrder | null> {
   const { id: _, createdAt: __, ...updateData } = data as any
   const collection = await getCollection(COLLECTION)
+  const unsetFields: Record<string, ''> = {}
 
-  if (updateData.items) {
-    updateData.totalAmount = (updateData.items || []).reduce(
+  if (updateData.trackingImageUrl === '' || updateData.trackingImageUrl === null) {
+    delete updateData.trackingImageUrl
+    unsetFields.trackingImageUrl = ''
+  }
+  if (updateData.trackingImagePublicId === '' || updateData.trackingImagePublicId === null) {
+    delete updateData.trackingImagePublicId
+    unsetFields.trackingImagePublicId = ''
+  }
+  if (updateData.phone2 === '' || updateData.phone2 === null) {
+    delete updateData.phone2
+    unsetFields.phone2 = ''
+  }
+
+  if (
+    updateData.items !== undefined ||
+    updateData.deliveryCost !== undefined ||
+    updateData.isAlreadyPaid !== undefined
+  ) {
+    const existing = await getCustomerOrderById(id)
+    const items = updateData.items ?? existing?.items ?? []
+    const rawDeliveryCost = updateData.deliveryCost ?? existing?.deliveryCost ?? 0
+    const deliveryCost = rawDeliveryCost > 0 ? rawDeliveryCost : 0
+    const isAlreadyPaid = Boolean(updateData.isAlreadyPaid ?? existing?.isAlreadyPaid ?? false)
+    const itemsTotal = items.reduce(
       (acc: number, item: any) => acc + item.quantity * item.price,
       0
     )
+    const totalAmount = itemsTotal + deliveryCost
+    updateData.deliveryCost = deliveryCost
+    updateData.isAlreadyPaid = isAlreadyPaid
+    updateData.totalAmount = totalAmount
+    updateData.totalPayable = isAlreadyPaid ? 0 : totalAmount
   }
 
-  await collection.updateOne({ id }, { $set: updateData })
+  const updateOp: any = {}
+  if (Object.keys(updateData).length > 0) {
+    updateOp.$set = updateData
+  }
+  if (Object.keys(unsetFields).length > 0) {
+    updateOp.$unset = unsetFields
+  }
+
+  if (Object.keys(updateOp).length > 0) {
+    await collection.updateOne({ id }, updateOp)
+  }
   return getCustomerOrderById(id)
 }
 

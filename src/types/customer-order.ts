@@ -17,7 +17,12 @@ export type CustomerOrder = {
   phone1: string
   phone2?: string
   items: CustomerOrderItem[]
-  totalAmount: number // sum of (item.quantity * item.price)
+  deliveryCost?: number // optional delivery fee (0 when not included)
+  isAlreadyPaid?: boolean // true when order is already paid (totalPayable = 0)
+  totalAmount: number // full order price: sum of (item.quantity * item.price) + (deliveryCost || 0)
+  totalPayable: number // COD amount to collect: 0 if isAlreadyPaid, otherwise totalAmount
+  trackingImageUrl?: string
+  trackingImagePublicId?: string
   status: 'Pending' | 'Sent' | 'Returned' | 'Failed'
   createdAt: string
 }
