@@ -12,5 +12,11 @@
       "src": "/(.*)",
       "dest": "api/index.ts"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/bot/followups/process-due",
+      "schedule": "0 9 * * *"
+    }
   ]
 }
