@@ -1,0 +1,154 @@
+import axios from 'axios'
+
+export interface WhatsAppSendResult {
+  success: boolean
+  waMessageId?: string
+  simulated?: boolean
+  error?: string
+  rawResponse?: any
+}
+
+class WhatsAppCloudClient {
+  isConfigured(): boolean {
+    return Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN)
+  }
+
+  private getEndpoint(): string {
+    const version = process.env.WHATSAPP_API_VERSION || 'v25.0'
+    return `https://graph.facebook.com/${version}/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`
+  }
+
+  private async postPayload(payload: Record<string, any>): Promise<WhatsAppSendResult> {
+    if (!this.isConfigured()) {
+      const simId = `sim_wamid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      return { success: true, waMessageId: simId, simulated: true }
+    }
+
+    const maxRetries = 3
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const { data } = await axios.post(this.getEndpoint(), payload, {
+          headers: {
+            Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 12000
+        })
+        return {
+          success: true,
+          waMessageId: data?.messages?.[0]?.id,
+          simulated: false,
+          rawResponse: data
+        }
+      } catch (err: any) {
+        const status = err?.response?.status
+        const errMsg =
+          err?.response?.data?.error?.message || err?.message || 'WhatsApp API send failed'
+        if ((status === 429 || (status && status >= 500)) && attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, attempt * 1000))
+          continue
+        }
+        return { success: false, error: errMsg }
+      }
+    }
+    return { success: false, error: 'Max retry attempts reached' }
+  }
+
+  async sendText(to: string, body: string, previewUrl = false): Promise<WhatsAppSendResult> {
+    return this.postPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'text',
+      text: { body: body.slice(0, 4096), preview_url: previewUrl }
+    })
+  }
+
+  async sendImage(to: string, link: string, caption?: string): Promise<WhatsAppSendResult> {
+    return this.postPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'image',
+      image: { link, ...(caption ? { caption: caption.slice(0, 1024) } : {}) }
+    })
+  }
+
+  async sendVideo(to: string, link: string, caption?: string): Promise<WhatsAppSendResult> {
+    return this.postPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'video',
+      video: { link, ...(caption ? { caption: caption.slice(0, 1024) } : {}) }
+    })
+  }
+
+  async sendDocument(
+    to: string,
+    link: string,
+    filename?: string,
+    caption?: string
+  ): Promise<WhatsAppSendResult> {
+    return this.postPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'document',
+      document: {
+        link,
+        ...(filename ? { filename } : {}),
+        ...(caption ? { caption: caption.slice(0, 1024) } : {})
+      }
+    })
+  }
+
+  async sendTemplate(
+    to: string,
+    templateName: string,
+    languageCode = 'en',
+    bodyParameters: string[] = []
+  ): Promise<WhatsAppSendResult> {
+    return this.postPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'template',
+      template: {
+        name: templateName,
+        language: { code: languageCode },
+        ...(bodyParameters.length > 0
+          ? {
+              components: [
+                {
+                  type: 'body',
+                  parameters: bodyParameters.map((text) => ({ type: 'text', text }))
+                }
+              ]
+            }
+          : {})
+      }
+    })
+  }
+
+  async markAsRead(waMessageId: string): Promise<void> {
+    if (!this.isConfigured() || waMessageId.startsWith('sim_')) return
+    try {
+      await axios.post(
+        this.getEndpoint(),
+        { messaging_product: 'whatsapp', status: 'read', message_id: waMessageId },
+        {
+          headers: {
+            Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: 6000
+        }
+      )
+    } catch {
+      // ignore non-critical read receipt failure
+    }
+  }
+}
+
+export const whatsappClient = new WhatsAppCloudClient()

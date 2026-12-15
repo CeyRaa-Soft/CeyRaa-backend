@@ -1,0 +1,563 @@
+import { cleanMongoDoc, cleanMongoDocs, getBotCollection } from '../lib/db'
+import { generateId, sha256Hash } from '../lib/crypto'
+import type {
+  BotAiExecutionLog,
+  BotAiSettings,
+  BotConversation,
+  BotCustomer,
+  BotLead,
+  BotMessage,
+  BotWebhookEvent,
+  LeadPriority,
+  LeadStatus,
+  OrderDraft
+} from '../types'
+import { resolveAdProductMapping } from './ad-mappings.service'
+import { aiSalesAgent } from './ai-agent.service'
+import { followUpsService } from './followups.service'
+import { botOrdersService } from './orders.service'
+import { whatsappClient } from './whatsapp.client'
+import {
+  ParsedInboundMessage,
+  ParsedStatusUpdate,
+  parseMetaWebhookPayload
+} from './whatsapp.parser'
+
+const OPT_OUT_REGEX = /^(stop|unsubscribe|opt\s*out|cancel\s*messages|no\s*more\s*messages)$/i
+
+function mergeUnique(existing: string[], incoming: string[]): string[] {
+  return Array.from(new Set([...(existing || []), ...(incoming || [])].filter(Boolean)))
+}
+
+function computePriority(intentScore: number, status: LeadStatus): LeadPriority {
+  if (status === 'ORDER_PENDING' || intentScore >= 80) return 'URGENT'
+  if (status === 'QUALIFIED' || intentScore >= 60) return 'HIGH'
+  if (intentScore >= 35) return 'MEDIUM'
+  return 'LOW'
+}
+
+export const whatsappOrchestrator = {
+  async handleWebhookPayload(payload: any): Promise<{
+    duplicate: boolean
+    messagesProcessed: number
+    statusesUpdated: number
+  }> {
+    const webhooksCol = await getBotCollection('webhookEvents')
+    const hash = sha256Hash(JSON.stringify(payload))
+    const existing = await webhooksCol.findOne({ eventHash: hash })
+    if (existing) {
+      return { duplicate: true, messagesProcessed: 0, statusesUpdated: 0 }
+    }
+
+    const now = new Date().toISOString()
+    const eventDoc: BotWebhookEvent = {
+      id: generateId('whevt'),
+      eventHash: hash,
+      source: 'whatsapp',
+      eventType: 'messages_webhook',
+      payload,
+      processed: false,
+      createdAt: now
+    }
+    await webhooksCol.insertOne(eventDoc)
+
+    const { messages, statuses } = parseMetaWebhookPayload(payload)
+    let messagesProcessed = 0
+    let statusesUpdated = 0
+
+    for (const st of statuses) {
+      await this.applyDeliveryStatus(st)
+      statusesUpdated++
+    }
+
+    for (const msg of messages) {
+      const ok = await this.ingestAndProcessInbound(msg)
+      if (ok) messagesProcessed++
+    }
+
+    await webhooksCol.updateOne(
+      { id: eventDoc.id },
+      { $set: { processed: true, processedAt: new Date().toISOString() } }
+    )
+
+    return { duplicate: false, messagesProcessed, statusesUpdated }
+  },
+
+  async applyDeliveryStatus(st: ParsedStatusUpdate): Promise<void> {
+    const msgsCol = await getBotCollection('messages')
+    const existing = await msgsCol.findOne({ waMessageId: st.waMessageId })
+    if (!existing) return
+
+    await msgsCol.updateOne(
+      { waMessageId: st.waMessageId },
+      {
+        $set: {
+          deliveryStatus: st.status,
+          ...(st.status === 'DELIVERED' ? { deliveredAt: st.timestamp } : {}),
+          ...(st.status === 'READ' ? { readAt: st.timestamp } : {}),
+          ...(st.errorMessage ? { failureReason: st.errorMessage } : {})
+        }
+      }
+    )
+  },
+
+  async ingestAndProcessInbound(parsed: ParsedInboundMessage): Promise<boolean> {
+    const [customersCol, leadsCol, convsCol, msgsCol, settingsCol, aiLogsCol] = await Promise.all([
+      getBotCollection('customers'),
+      getBotCollection('leads'),
+      getBotCollection('conversations'),
+      getBotCollection('messages'),
+      getBotCollection('aiSettings'),
+      getBotCollection('aiLogs')
+    ])
+
+    // 1. Strict idempotency check by waMessageId
+    if (await msgsCol.findOne({ waMessageId: parsed.waMessageId })) {
+      return false
+    }
+
+    const now = parsed.timestamp || new Date().toISOString()
+    const windowExpiresAt = new Date(new Date(now).getTime() + 24 * 60 * 60 * 1000).toISOString()
+
+    // 2. Upsert Customer
+    let customer = cleanMongoDoc<BotCustomer>(
+      await customersCol.findOne({ waId: parsed.fromWaId })
+    )
+    if (!customer) {
+      customer = {
+        id: generateId('cust'),
+        waId: parsed.fromWaId,
+        phone: parsed.phone,
+        name: parsed.profileName || parsed.phone,
+        profileName: parsed.profileName || null,
+        preferredLanguage: 'en',
+        preferredSizes: [],
+        preferredColors: [],
+        optedOut: false,
+        firstContactAt: now,
+        lastInteractionAt: now,
+        lastCustomerMessageAt: now,
+        createdAt: now,
+        updatedAt: now
+      }
+      await customersCol.insertOne(customer)
+    } else {
+      await customersCol.updateOne(
+        { id: customer.id },
+        {
+          $set: {
+            ...(parsed.profileName ? { profileName: parsed.profileName, name: customer.name || parsed.profileName } : {}),
+            lastInteractionAt: now,
+            lastCustomerMessageAt: now,
+            updatedAt: now
+          }
+        }
+      )
+      customer = cleanMongoDoc<BotCustomer>(await customersCol.findOne({ id: customer.id }))!
+    }
+
+    // 3. Resolve Ad-to-Product Mapping if referral present
+    const resolvedAd = parsed.referral
+      ? await resolveAdProductMapping({
+          adId: parsed.referral.adId,
+          campaignId: parsed.referral.campaignId,
+          referralSourceUrl: parsed.referral.sourceUrl,
+          referralHeadline: parsed.referral.headline,
+          referralBody: parsed.referral.body
+        })
+      : null
+
+    // 4. Find or create Lead
+    let lead = cleanMongoDoc<BotLead>(
+      await leadsCol.findOne(
+        { customerId: customer.id, status: { $nin: ['ORDER_CONFIRMED', 'LOST'] } },
+        { sort: { createdAt: -1 } }
+      )
+    )
+
+    if (!lead) {
+      lead = {
+        id: generateId('lead'),
+        customerId: customer.id,
+        status: 'NEW_LEAD',
+        priority: 'MEDIUM',
+        intentScore: resolvedAd ? 25 : 15,
+        sourceType: parsed.referral?.sourceType || 'ORGANIC',
+        adId: parsed.referral?.adId || resolvedAd?.mapping.adId || null,
+        campaignId: parsed.referral?.campaignId || resolvedAd?.mapping.campaignId || null,
+        campaignName: resolvedAd?.mapping.campaignName || null,
+        referralSourceUrl: parsed.referral?.sourceUrl || null,
+        referralHeadline: parsed.referral?.headline || null,
+        referralBody: parsed.referral?.body || null,
+        ctwaClid: parsed.referral?.ctwaClid || null,
+        adMappingId: resolvedAd?.mapping.id || null,
+        interestedProducts: resolvedAd?.mapping
+          ? [
+              {
+                designId: resolvedAd.mapping.primaryDesignId,
+                code: resolvedAd.mapping.primaryDesignCode,
+                name: resolvedAd.mapping.primaryDesignName
+              }
+            ]
+          : [],
+        requestedSizes: [],
+        requestedColors: [],
+        lastInteractionAt: now,
+        createdAt: now,
+        updatedAt: now
+      }
+      await leadsCol.insertOne(lead)
+    } else {
+      const updates: Record<string, any> = { lastInteractionAt: now, updatedAt: now }
+      if (parsed.referral?.adId && !lead.adId) updates.adId = parsed.referral.adId
+      if (resolvedAd?.mapping && !lead.adMappingId) {
+        updates.adMappingId = resolvedAd.mapping.id
+        updates.campaignId = resolvedAd.mapping.campaignId || lead.campaignId
+        updates.campaignName = resolvedAd.mapping.campaignName || lead.campaignName
+      }
+      await leadsCol.updateOne({ id: lead.id }, { $set: updates })
+      lead = cleanMongoDoc<BotLead>(await leadsCol.findOne({ id: lead.id }))!
+    }
+
+    // 5. Find or create Conversation
+    let conversation = cleanMongoDoc<BotConversation>(
+      await convsCol.findOne(
+        { customerId: customer.id, status: { $in: ['OPEN', 'PENDING_HUMAN'] } },
+        { sort: { updatedAt: -1 } }
+      )
+    )
+
+    if (!conversation) {
+      conversation = {
+        id: generateId('conv'),
+        customerId: customer.id,
+        leadId: lead.id,
+        status: 'OPEN',
+        handlerMode: 'AI',
+        aiEnabled: true,
+        unreadCount: 1,
+        lastMessageAt: now,
+        lastMessagePreview: parsed.content.slice(0, 120),
+        windowExpiresAt,
+        createdAt: now,
+        updatedAt: now
+      }
+      await convsCol.insertOne(conversation)
+    } else {
+      await convsCol.updateOne(
+        { id: conversation.id },
+        {
+          $set: {
+            leadId: conversation.leadId || lead.id,
+            lastMessageAt: now,
+            lastMessagePreview: parsed.content.slice(0, 120),
+            windowExpiresAt,
+            updatedAt: now
+          },
+          $inc: { unreadCount: 1 }
+        }
+      )
+      conversation = cleanMongoDoc<BotConversation>(
+        await convsCol.findOne({ id: conversation.id })
+      )!
+    }
+
+    // 6. Save Inbound Message
+    const seq = (await msgsCol.countDocuments({ conversationId: conversation.id })) + 1
+    const inboundMsg: BotMessage = {
+      id: generateId('msg'),
+      conversationId: conversation.id,
+      customerId: customer.id,
+      waMessageId: parsed.waMessageId,
+      direction: 'INBOUND',
+      senderType: 'CUSTOMER',
+      messageType: parsed.messageType,
+      content: parsed.content,
+      mediaUrl: parsed.mediaUrl || null,
+      mediaCaption: parsed.mediaCaption || null,
+      mediaMimeType: parsed.mediaMimeType || null,
+      interactivePayload: parsed.interactivePayload || null,
+      referralPayload: parsed.referral?.raw || null,
+      deliveryStatus: 'DELIVERED',
+      sequenceNumber: seq,
+      sentAt: now,
+      createdAt: now
+    }
+    await msgsCol.insertOne(inboundMsg)
+
+    // 7. Cancel pending follow-ups since customer replied
+    await followUpsService.cancelActiveForConversation(conversation.id, 'Customer replied')
+
+    // 8. Handle opt-out
+    if (OPT_OUT_REGEX.test(parsed.content.trim())) {
+      await customersCol.updateOne(
+        { id: customer.id },
+        { $set: { optedOut: true, optedOutAt: now, updatedAt: now } }
+      )
+      await whatsappClient.sendText(
+        customer.waId,
+        'You have been unsubscribed from automated follow-ups from CeyRaa. Message us anytime if you need help!'
+      )
+      return true
+    }
+
+    whatsappClient.markAsRead(parsed.waMessageId).catch(() => undefined)
+
+    // 9. Respect Human Takeover / AI Pause
+    if (!conversation.aiEnabled || conversation.handlerMode === 'HUMAN') {
+      return true
+    }
+
+    const [settings, recentMessages] = await Promise.all([
+      settingsCol.findOne({ id: 'default' }).then((d) => cleanMongoDoc<BotAiSettings>(d)),
+      msgsCol
+        .find({ conversationId: conversation.id })
+        .sort({ sequenceNumber: 1, createdAt: 1 })
+        .limit(20)
+        .toArray()
+        .then((docs) => cleanMongoDocs<BotMessage>(docs))
+    ])
+
+    const history = recentMessages
+      .filter((m) => m.id !== inboundMsg.id && m.content)
+      .map((m) => ({
+        role: m.direction === 'INBOUND' ? ('user' as const) : ('assistant' as const),
+        content: m.content || ''
+      }))
+
+    const decision = await aiSalesAgent.generateDecision({
+      latestUserMessage: inboundMsg.content || '',
+      conversationHistory: history,
+      customerName: customer.name || customer.profileName || undefined,
+      customerPhone: customer.phone,
+      adMappingId: lead.adMappingId || null,
+      referral: lead.adId
+        ? {
+            adId: lead.adId,
+            campaignId: lead.campaignId,
+            referralSourceUrl: lead.referralSourceUrl,
+            referralHeadline: lead.referralHeadline,
+            referralBody: lead.referralBody
+          }
+        : null,
+      interestedProductCodes: (lead.interestedProducts || []).map((p) => p.code).filter(Boolean),
+      existingOrderDraft: conversation.pendingOrderDraft || null
+    })
+
+    // Log AI Execution
+    const aiLog: BotAiExecutionLog = {
+      id: generateId('ailog'),
+      conversationId: conversation.id,
+      messageId: inboundMsg.id,
+      provider: decision.providerUsed,
+      model: decision.modelUsed,
+      promptTokens: decision.promptTokens,
+      completionTokens: decision.completionTokens,
+      latencyMs: decision.latencyMs,
+      toolCalls: decision.toolCalls,
+      mediaActions: decision.mediaActions,
+      detectedIntent: decision.detectedIntent,
+      suggestedLeadStatus: decision.suggestedLeadStatus,
+      confidence: decision.confidence,
+      escalated: decision.shouldEscalate,
+      createdAt: new Date().toISOString()
+    }
+    await aiLogsCol.insertOne(aiLog)
+
+    // Handle validated Order Creation directly into CeyRaa
+    let replyText = decision.replyText
+    let nextOrderDraft: OrderDraft | null = decision.orderDraftUpdate
+      ? { ...(conversation.pendingOrderDraft || {}), ...decision.orderDraftUpdate }
+      : conversation.pendingOrderDraft || null
+
+    if (
+      nextOrderDraft?.readyToSubmit &&
+      nextOrderDraft.customerName &&
+      nextOrderDraft.phone1 &&
+      nextOrderDraft.deliveryAddress &&
+      nextOrderDraft.designId &&
+      nextOrderDraft.color &&
+      nextOrderDraft.size &&
+      nextOrderDraft.quantity
+    ) {
+      const matchedProd = decision.groundedProducts.find(
+        (p) => p.id === nextOrderDraft!.designId || p.code === nextOrderDraft!.designCode
+      )
+      const orderRes = await botOrdersService.createOrder({
+        customerId: customer.id,
+        leadId: lead.id,
+        conversationId: conversation.id,
+        customerName: nextOrderDraft.customerName,
+        phone1: nextOrderDraft.phone1,
+        phone2: nextOrderDraft.phone2,
+        deliveryAddress: nextOrderDraft.deliveryAddress,
+        notes: nextOrderDraft.notes,
+        items: [
+          {
+            categoryId: nextOrderDraft.categoryId || matchedProd?.categoryId || 'UNKNOWN',
+            categoryName: nextOrderDraft.categoryName || matchedProd?.categoryName || 'Garment',
+            designId: nextOrderDraft.designId,
+            designCode: nextOrderDraft.designCode || matchedProd?.code || nextOrderDraft.designId,
+            designName: nextOrderDraft.designName || matchedProd?.name || 'CeyRaa Design',
+            color: nextOrderDraft.color,
+            size: nextOrderDraft.size,
+            quantity: Number(nextOrderDraft.quantity || 1),
+            price: Number(nextOrderDraft.unitPrice || matchedProd?.minPrice || 0)
+          }
+        ],
+        createdByType: 'AI',
+        commitToCeyRaa: true
+      })
+
+      if (orderRes.confirmedByBackend && orderRes.order.externalOrderId) {
+        replyText = `${replyText}\n\n✅ Order Confirmed! Reference ID: *${orderRes.order.externalOrderId}* (Total Payable: LKR ${Number(orderRes.order.totalPayable).toLocaleString('en-LK')}). Thank you for shopping with CeyRaa!`
+      } else {
+        replyText = `${replyText}\n\n📝 We saved your order request (*${orderRes.order.orderNumber}*) as *Pending Confirmation*. Our CeyRaa team will verify stock and confirm with you shortly!`
+      }
+      nextOrderDraft = null
+    }
+
+    // Send WhatsApp replies
+    const replyTime = new Date().toISOString()
+    if (settings?.autoSendAiReplies ?? true) {
+      const sendRes = await whatsappClient.sendText(customer.waId, replyText)
+      let outSeq = (await msgsCol.countDocuments({ conversationId: conversation.id })) + 1
+      await msgsCol.insertOne({
+        id: generateId('msg'),
+        conversationId: conversation.id,
+        customerId: customer.id,
+        waMessageId: sendRes.waMessageId || null,
+        direction: 'OUTBOUND',
+        senderType: 'AI',
+        messageType: 'TEXT',
+        content: replyText,
+        deliveryStatus: sendRes.success ? 'SENT' : 'FAILED',
+        failureReason: sendRes.error || null,
+        aiExecutionLogId: aiLog.id,
+        sequenceNumber: outSeq,
+        metadata: { simulated: Boolean(sendRes.simulated) },
+        sentAt: replyTime,
+        createdAt: replyTime
+      } as BotMessage)
+
+      for (const media of decision.mediaActions.slice(0, 3)) {
+        outSeq++
+        const mRes =
+          media.type === 'VIDEO'
+            ? await whatsappClient.sendVideo(customer.waId, media.url, media.caption)
+            : await whatsappClient.sendImage(customer.waId, media.url, media.caption)
+        await msgsCol.insertOne({
+          id: generateId('msg'),
+          conversationId: conversation.id,
+          customerId: customer.id,
+          waMessageId: mRes.waMessageId || null,
+          direction: 'OUTBOUND',
+          senderType: 'AI',
+          messageType: media.type === 'VIDEO' ? 'VIDEO' : 'IMAGE',
+          content: media.caption || media.type,
+          mediaUrl: media.url,
+          mediaCaption: media.caption || null,
+          deliveryStatus: mRes.success ? 'SENT' : 'FAILED',
+          failureReason: mRes.error || null,
+          aiExecutionLogId: aiLog.id,
+          sequenceNumber: outSeq,
+          sentAt: replyTime,
+          createdAt: replyTime
+        } as BotMessage)
+      }
+    }
+
+    // Update Customer preferences
+    await customersCol.updateOne(
+      { id: customer.id },
+      {
+        $set: {
+          preferredLanguage: decision.detectedLanguage || customer.preferredLanguage,
+          preferredSizes: mergeUnique(customer.preferredSizes, decision.extractedPreferences.sizes),
+          preferredColors: mergeUnique(
+            customer.preferredColors,
+            decision.extractedPreferences.colors
+          ),
+          updatedAt: replyTime
+        }
+      }
+    )
+
+    // Update Lead CRM intelligence
+    const nextStatus: LeadStatus =
+      lead.status === 'ORDER_CONFIRMED'
+        ? 'ORDER_CONFIRMED'
+        : decision.shouldEscalate
+          ? 'FOLLOW_UP_REQUIRED'
+          : decision.suggestedLeadStatus
+
+    const updatedInterested = [...(lead.interestedProducts || [])]
+    for (const code of decision.extractedPreferences.interestedDesignCodes) {
+      if (!updatedInterested.some((p) => p.code === code)) {
+        const found = decision.groundedProducts.find((g) => g.code === code)
+        updatedInterested.push({
+          designId: found?.id || code,
+          code,
+          name: found?.name || code
+        })
+      }
+    }
+
+    const nextIntentScore = Math.max(lead.intentScore, decision.intentScore)
+    const firstResponseTimeSec =
+      lead.firstResponseTimeSec ??
+      Math.max(1, Math.round((Date.now() - new Date(inboundMsg.createdAt).getTime()) / 1000))
+
+    await leadsCol.updateOne(
+      { id: lead.id },
+      {
+        $set: {
+          status: nextStatus,
+          intentScore: nextIntentScore,
+          intentSummary: decision.detectedIntent,
+          priority: computePriority(nextIntentScore, nextStatus),
+          interestedProducts: updatedInterested,
+          requestedSizes: mergeUnique(lead.requestedSizes, decision.extractedPreferences.sizes),
+          requestedColors: mergeUnique(lead.requestedColors, decision.extractedPreferences.colors),
+          firstResponseTimeSec,
+          lastInteractionAt: replyTime,
+          updatedAt: replyTime
+        }
+      }
+    )
+
+    // Update Conversation
+    await convsCol.updateOne(
+      { id: conversation.id },
+      {
+        $set: {
+          lastMessageAt: replyTime,
+          lastMessagePreview: replyText.slice(0, 120),
+          pendingOrderDraft: nextOrderDraft,
+          updatedAt: replyTime,
+          ...(decision.shouldEscalate
+            ? {
+                status: 'PENDING_HUMAN',
+                handlerMode: 'HUMAN',
+                aiEnabled: false,
+                aiPausedAt: replyTime,
+                escalationReason: decision.escalationReason || 'Escalated by AI agent'
+              }
+            : {})
+        }
+      }
+    )
+
+    // Schedule automated follow-up in MongoDB (processed by Vercel Cron!)
+    if (!decision.shouldEscalate && decision.followupTrigger) {
+      await followUpsService.scheduleByTrigger({
+        leadId: lead.id,
+        conversationId: conversation.id,
+        customerId: customer.id,
+        trigger: decision.followupTrigger
+      })
+    }
+
+    return true
+  }
+}
