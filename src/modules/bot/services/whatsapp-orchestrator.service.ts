@@ -331,7 +331,36 @@ export const whatsappOrchestrator = {
       )!
     }
 
-    // 5. Save Inbound Message
+    // 5. Resolve Quoted Reply (msg.context.id) & Download+Persist Inbound Image to Cloudinary!
+    let repliedMessage: BotMessage | null = null
+    let replyToDesignCode: string | null = null
+    if (parsed.replyToWaMessageId) {
+      repliedMessage = cleanMongoDoc<BotMessage>(
+        await msgsCol.findOne({ waMessageId: parsed.replyToWaMessageId })
+      )
+      if (repliedMessage) {
+        const metaCode = repliedMessage.metadata?.designCode
+        const textCodeMatch = `${repliedMessage.content || ''} ${repliedMessage.mediaCaption || ''}`.match(
+          /\b([A-Z]{2,5}\d{2,4})\b/
+        )
+        replyToDesignCode = metaCode || textCodeMatch?.[1] || null
+      }
+    }
+
+    let inboundImage: { base64: string; mimeType: string } | null = null
+    let permanentMediaUrl: string | null = parsed.mediaUrl || null
+    if (parsed.messageType === 'IMAGE' && parsed.mediaId) {
+      inboundImage = await whatsappClient.downloadMedia(parsed.mediaId)
+      if (inboundImage) {
+        const cloudUrl = await whatsappClient.uploadInboundMediaToCloudinary(
+          inboundImage.base64,
+          inboundImage.mimeType
+        )
+        if (cloudUrl) permanentMediaUrl = cloudUrl
+      }
+    }
+
+    // 6. Save Inbound Message (with permanent Cloudinary photo URL & quoted reply info!)
     const seq = (await msgsCol.countDocuments({ conversationId: conversation.id })) + 1
     const inboundMsg: BotMessage = {
       id: generateId('msg'),
@@ -342,9 +371,14 @@ export const whatsappOrchestrator = {
       senderType: 'CUSTOMER',
       messageType: parsed.messageType,
       content: parsed.content,
-      mediaUrl: parsed.mediaUrl || null,
+      mediaUrl: permanentMediaUrl,
       mediaCaption: parsed.mediaCaption || null,
       mediaMimeType: parsed.mediaMimeType || null,
+      replyToWaMessageId: parsed.replyToWaMessageId || null,
+      replyToMessageId: repliedMessage?.id || null,
+      replyToPreview: repliedMessage?.content || repliedMessage?.mediaCaption || null,
+      replyToMediaUrl: repliedMessage?.mediaUrl || null,
+      replyToDesignCode,
       interactivePayload: parsed.interactivePayload || null,
       referralPayload: parsed.referral?.raw || null,
       deliveryStatus: 'DELIVERED',
@@ -409,15 +443,34 @@ export const whatsappOrchestrator = {
             : m.content || ''
       }))
 
-    // Download inbound image/screenshot for Gemini Vision if customer sent a photo!
-    const inboundImage =
-      parsed.messageType === 'IMAGE' && parsed.mediaId
-        ? await whatsappClient.downloadMedia(parsed.mediaId)
-        : null
+    // If current message is text sent right after an inbound photo (within 10 min, e.g. photo -> "Me top eka kiyada"),
+    // fetch that recent photo from Cloudinary so Gemini Vision can identify the top/dress!
+    if (!inboundImage && parsed.messageType === 'TEXT') {
+      const tenMinAgo = Date.now() - 10 * 60 * 1000
+      const recentPhotoMsg = [...recentMessages]
+        .reverse()
+        .find(
+          (m) =>
+            m.direction === 'INBOUND' &&
+            m.messageType === 'IMAGE' &&
+            m.mediaUrl &&
+            m.mediaUrl.includes('cloudinary.com') &&
+            new Date(m.createdAt).getTime() >= tenMinAgo
+        )
+      if (recentPhotoMsg?.mediaUrl) {
+        inboundImage = await whatsappClient.fetchImageAsBase64(recentPhotoMsg.mediaUrl)
+      }
+    }
 
     const decision = await aiSalesAgent.generateDecision({
       latestUserMessage: inboundMsg.content || '',
       inboundImage,
+      repliedToContext: repliedMessage
+        ? {
+            preview: repliedMessage.content || repliedMessage.mediaCaption || null,
+            designCode: replyToDesignCode
+          }
+        : null,
       conversationHistory: history,
       customerName: customer.name || customer.profileName || undefined,
       customerPhone: customer.phone,
@@ -607,7 +660,7 @@ export const whatsappOrchestrator = {
         createdAt: replyTime
       } as BotMessage)
 
-      for (const media of decision.mediaActions.slice(0, 3)) {
+      for (const media of decision.mediaActions.slice(0, 5)) {
         outSeq++
         const mRes =
           media.type === 'VIDEO'
@@ -627,6 +680,7 @@ export const whatsappOrchestrator = {
           deliveryStatus: mRes.success ? 'SENT' : 'FAILED',
           failureReason: mRes.error || null,
           aiExecutionLogId: aiLog.id,
+          metadata: media.designCode ? { designCode: media.designCode } : null,
           sequenceNumber: outSeq,
           sentAt: replyTime,
           createdAt: replyTime

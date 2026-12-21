@@ -225,6 +225,11 @@ export interface BotMessage {
   mediaUrl?: string | null
   mediaCaption?: string | null
   mediaMimeType?: string | null
+  replyToWaMessageId?: string | null
+  replyToMessageId?: string | null
+  replyToPreview?: string | null
+  replyToMediaUrl?: string | null
+  replyToDesignCode?: string | null
   interactivePayload?: Record<string, any> | null
   templateName?: string | null
   referralPayload?: Record<string, any> | null

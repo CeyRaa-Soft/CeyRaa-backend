@@ -23,6 +23,7 @@ export interface ParsedInboundMessage {
   mediaUrl?: string
   mediaCaption?: string
   mediaMimeType?: string
+  replyToWaMessageId?: string
   interactivePayload?: Record<string, any>
   referral?: ParsedReferral
 }
@@ -222,6 +223,7 @@ export function parseMetaWebhookPayload(payload: any): {
           mediaUrl,
           mediaCaption,
           mediaMimeType,
+          replyToWaMessageId: msg.context?.id ? String(msg.context.id) : undefined,
           interactivePayload,
           referral
         })

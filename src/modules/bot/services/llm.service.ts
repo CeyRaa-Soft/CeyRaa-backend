@@ -4,6 +4,7 @@ import type { AiProvider } from '../types'
 export interface LlmInlineImage {
   base64: string
   mimeType: string
+  label?: string
 }
 
 export interface LlmCallInput {
@@ -17,6 +18,7 @@ export interface LlmCallInput {
     role: 'user' | 'assistant'
     content: string
     image?: LlmInlineImage | null
+    referenceImages?: LlmInlineImage[]
   }>
 }
 
@@ -54,6 +56,7 @@ async function callGeminiModel(
   const contents = input.messages.map((m) => {
     const parts: any[] = [{ text: m.content || ' ' }]
     if (m.image?.base64 && m.image?.mimeType) {
+      parts.push({ text: m.image.label || 'CUSTOMER SENT THIS IMAGE:' })
       parts.push({
         inline_data: {
           mime_type: m.image.mimeType,
@@ -61,28 +64,49 @@ async function callGeminiModel(
         }
       })
     }
+    if (Array.isArray(m.referenceImages) && m.referenceImages.length > 0) {
+      for (const ref of m.referenceImages) {
+        if (!ref.base64) continue
+        if (ref.label) parts.push({ text: ref.label })
+        parts.push({
+          inline_data: {
+            mime_type: ref.mimeType || 'image/jpeg',
+            data: ref.base64
+          }
+        })
+      }
+    }
     return {
       role: m.role === 'assistant' ? 'model' : 'user',
       parts
     }
   })
 
+  // Gemini 3 models use thinking tokens; ensure ample output token budget & bounded thinking!
+  const generationConfig: Record<string, any> = {
+    temperature: input.temperature,
+    maxOutputTokens: Math.max(2048, input.maxTokens),
+    responseMimeType: 'application/json'
+  }
+  if (modelName.includes('gemini-3') || modelName.includes('2.5')) {
+    generationConfig.thinkingConfig = { thinkingBudget: 256 }
+  }
+
   const { data } = await axios.post(
     url,
     {
       system_instruction: { parts: [{ text: input.systemPrompt }] },
       contents,
-      generationConfig: {
-        temperature: input.temperature,
-        maxOutputTokens: input.maxTokens,
-        responseMimeType: 'application/json'
-      }
+      generationConfig
     },
-    { timeout: 22000 }
+    { timeout: 25000 }
   )
 
   const text =
-    data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || ''
+    data?.candidates?.[0]?.content?.parts
+      ?.filter((p: any) => !p.thought && typeof p.text === 'string')
+      .map((p: any) => p.text)
+      .join('') || ''
 
   return {
     rawText: text,
@@ -103,7 +127,11 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
         process.env.GEMINI_STRONG_MODEL || input.model || 'gemini-3-flash-preview'
       const freeModel = process.env.GEMINI_FREE_MODEL || 'gemini-3.1-flash-lite'
       const candidates = Array.from(
-        new Set([strongModel, freeModel, 'gemini-2.5-flash'].filter(Boolean))
+        new Set(
+          [strongModel, freeModel, 'gemini-3-flash-preview', 'gemini-3.1-flash-lite'].filter(
+            (m) => Boolean(m) && !m.includes('2.5-flash')
+          )
+        )
       )
 
       for (const candidate of candidates) {
@@ -127,7 +155,7 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
         {
           model: input.model || 'gpt-4o-mini',
           temperature: input.temperature,
-          max_tokens: input.maxTokens,
+          max_tokens: Math.max(1200, input.maxTokens),
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: input.systemPrompt },
@@ -169,7 +197,7 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
         'https://api.anthropic.com/v1/messages',
         {
           model: modelName,
-          max_tokens: input.maxTokens,
+          max_tokens: Math.max(1200, input.maxTokens),
           temperature: input.temperature,
           system: input.systemPrompt,
           messages: input.messages.map((m) => ({ role: m.role, content: m.content }))
