@@ -19,11 +19,21 @@ export interface ParsedInboundMessage {
   timestamp: string
   messageType: MessageType
   content: string
+  mediaId?: string
   mediaUrl?: string
   mediaCaption?: string
   mediaMimeType?: string
   interactivePayload?: Record<string, any>
   referral?: ParsedReferral
+}
+
+export interface ParsedHumanEchoMessage {
+  waMessageId: string
+  toWaId: string
+  phone: string
+  timestamp: string
+  messageType: MessageType
+  content: string
 }
 
 export interface ParsedStatusUpdate {
@@ -66,17 +76,49 @@ function mapDeliveryStatus(status: string): DeliveryStatus {
 
 export function parseMetaWebhookPayload(payload: any): {
   messages: ParsedInboundMessage[]
+  humanEchoes: ParsedHumanEchoMessage[]
   statuses: ParsedStatusUpdate[]
 } {
   const messages: ParsedInboundMessage[] = []
+  const humanEchoes: ParsedHumanEchoMessage[] = []
   const statuses: ParsedStatusUpdate[] = []
 
   const entries: any[] = Array.isArray(payload?.entry) ? payload.entry : []
   for (const entry of entries) {
     const changes: any[] = Array.isArray(entry?.changes) ? entry.changes : []
     for (const change of changes) {
+      const field = String(change?.field || '')
       const value = change?.value
       if (!value) continue
+
+      // Handle WhatsApp Business App phone replies (Coexistence echo webhooks)
+      const rawEchoes: any[] = Array.isArray(value.message_echoes)
+        ? value.message_echoes
+        : field === 'smb_message_echoes' && Array.isArray(value.messages)
+          ? value.messages
+          : []
+
+      for (const echo of rawEchoes) {
+        const toWaId = String(echo.to || '')
+        if (!toWaId || !echo.id) continue
+        const tsSeconds = Number(echo.timestamp || Math.floor(Date.now() / 1000))
+        const content =
+          echo.text?.body ||
+          echo.image?.caption ||
+          echo.video?.caption ||
+          echo.document?.caption ||
+          `[${echo.type || 'message'} sent from phone]`
+        humanEchoes.push({
+          waMessageId: String(echo.id),
+          toWaId,
+          phone: toWaId.startsWith('+') ? toWaId : `+${toWaId}`,
+          timestamp: new Date(tsSeconds * 1000).toISOString(),
+          messageType: echo.type === 'image' ? 'IMAGE' : 'TEXT',
+          content
+        })
+      }
+
+      if (field === 'smb_message_echoes') continue
 
       const contactByWaId = new Map<string, string>()
       for (const c of Array.isArray(value.contacts) ? value.contacts : []) {
@@ -89,6 +131,7 @@ export function parseMetaWebhookPayload(payload: any): {
 
         let messageType: MessageType = 'UNKNOWN'
         let content = ''
+        let mediaId: string | undefined
         let mediaUrl: string | undefined
         let mediaCaption: string | undefined
         let mediaMimeType: string | undefined
@@ -101,6 +144,7 @@ export function parseMetaWebhookPayload(payload: any): {
             break
           case 'image':
             messageType = 'IMAGE'
+            mediaId = msg.image?.id
             mediaUrl = msg.image?.url
             mediaCaption = msg.image?.caption
             mediaMimeType = msg.image?.mime_type
@@ -108,6 +152,7 @@ export function parseMetaWebhookPayload(payload: any): {
             break
           case 'video':
             messageType = 'VIDEO'
+            mediaId = msg.video?.id
             mediaUrl = msg.video?.url
             mediaCaption = msg.video?.caption
             mediaMimeType = msg.video?.mime_type
@@ -115,6 +160,7 @@ export function parseMetaWebhookPayload(payload: any): {
             break
           case 'document':
             messageType = 'DOCUMENT'
+            mediaId = msg.document?.id
             mediaUrl = msg.document?.url
             mediaCaption = msg.document?.caption
             mediaMimeType = msg.document?.mime_type
@@ -122,6 +168,7 @@ export function parseMetaWebhookPayload(payload: any): {
             break
           case 'audio':
             messageType = 'AUDIO'
+            mediaId = msg.audio?.id
             mediaMimeType = msg.audio?.mime_type
             content = '[Customer sent an audio message]'
             break
@@ -171,6 +218,7 @@ export function parseMetaWebhookPayload(payload: any): {
           timestamp: new Date(tsSeconds * 1000).toISOString(),
           messageType,
           content,
+          mediaId,
           mediaUrl,
           mediaCaption,
           mediaMimeType,
@@ -197,5 +245,5 @@ export function parseMetaWebhookPayload(payload: any): {
     }
   }
 
-  return { messages, statuses }
+  return { messages, humanEchoes, statuses }
 }

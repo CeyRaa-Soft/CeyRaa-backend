@@ -1,6 +1,11 @@
 import axios from 'axios'
 import type { AiProvider } from '../types'
 
+export interface LlmInlineImage {
+  base64: string
+  mimeType: string
+}
+
 export interface LlmCallInput {
   provider: AiProvider
   model: string
@@ -8,7 +13,11 @@ export interface LlmCallInput {
   temperature: number
   maxTokens: number
   systemPrompt: string
-  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+  messages: Array<{
+    role: 'user' | 'assistant'
+    content: string
+    image?: LlmInlineImage | null
+  }>
 }
 
 export interface LlmCallOutput {
@@ -33,11 +42,85 @@ function resolveApiKey(provider: AiProvider, dbKey?: string | null): string {
   }
 }
 
+async function callGeminiModel(
+  apiKey: string,
+  modelName: string,
+  input: LlmCallInput
+): Promise<LlmCallOutput> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    modelName
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`
+
+  const contents = input.messages.map((m) => {
+    const parts: any[] = [{ text: m.content || ' ' }]
+    if (m.image?.base64 && m.image?.mimeType) {
+      parts.push({
+        inline_data: {
+          mime_type: m.image.mimeType,
+          data: m.image.base64
+        }
+      })
+    }
+    return {
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts
+    }
+  })
+
+  const { data } = await axios.post(
+    url,
+    {
+      system_instruction: { parts: [{ text: input.systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: input.temperature,
+        maxOutputTokens: input.maxTokens,
+        responseMimeType: 'application/json'
+      }
+    },
+    { timeout: 22000 }
+  )
+
+  const text =
+    data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || ''
+
+  return {
+    rawText: text,
+    promptTokens: data?.usageMetadata?.promptTokenCount || 0,
+    completionTokens: data?.usageMetadata?.candidatesTokenCount || 0,
+    providerUsed: 'GEMINI',
+    modelUsed: modelName
+  }
+}
+
 export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOutput | null> {
   const apiKey = resolveApiKey(input.provider, input.apiKey)
   if (input.provider === 'MOCK' || !apiKey) return null
 
   try {
+    if (input.provider === 'GEMINI') {
+      const strongModel =
+        process.env.GEMINI_STRONG_MODEL || input.model || 'gemini-3-flash-preview'
+      const freeModel = process.env.GEMINI_FREE_MODEL || 'gemini-3.1-flash-lite'
+      const candidates = Array.from(
+        new Set([strongModel, freeModel, 'gemini-2.5-flash'].filter(Boolean))
+      )
+
+      for (const candidate of candidates) {
+        try {
+          const out = await callGeminiModel(apiKey, candidate, input)
+          if (out.rawText && out.rawText.trim()) return out
+        } catch (err: any) {
+          // eslint-disable-next-line no-console
+          console.warn(
+            `[Cey-Bot AI] Gemini model "${candidate}" failed:`,
+            err?.response?.data?.error?.message || err?.message
+          )
+        }
+      }
+      return null
+    }
+
     if (input.provider === 'OPENAI') {
       const { data } = await axios.post(
         'https://api.openai.com/v1/chat/completions',
@@ -46,11 +129,29 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
           temperature: input.temperature,
           max_tokens: input.maxTokens,
           response_format: { type: 'json_object' },
-          messages: [{ role: 'system', content: input.systemPrompt }, ...input.messages]
+          messages: [
+            { role: 'system', content: input.systemPrompt },
+            ...input.messages.map((m) =>
+              m.image?.base64
+                ? {
+                    role: m.role,
+                    content: [
+                      { type: 'text', text: m.content || 'Customer sent this image' },
+                      {
+                        type: 'image_url',
+                        image_url: {
+                          url: `data:${m.image.mimeType};base64,${m.image.base64}`
+                        }
+                      }
+                    ]
+                  }
+                : { role: m.role, content: m.content }
+            )
+          ]
         },
         {
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-          timeout: 25000
+          timeout: 22000
         }
       )
       return {
@@ -59,39 +160,6 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
         completionTokens: data?.usage?.completion_tokens || 0,
         providerUsed: 'OPENAI',
         modelUsed: input.model || 'gpt-4o-mini'
-      }
-    }
-
-    if (input.provider === 'GEMINI') {
-      const modelName = input.model || 'gemini-2.5-flash'
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        modelName
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`
-      const contents = input.messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }]
-      }))
-      const { data } = await axios.post(
-        url,
-        {
-          system_instruction: { parts: [{ text: input.systemPrompt }] },
-          contents,
-          generationConfig: {
-            temperature: input.temperature,
-            maxOutputTokens: input.maxTokens,
-            responseMimeType: 'application/json'
-          }
-        },
-        { timeout: 25000 }
-      )
-      const text =
-        data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || ''
-      return {
-        rawText: text,
-        promptTokens: data?.usageMetadata?.promptTokenCount || 0,
-        completionTokens: data?.usageMetadata?.candidatesTokenCount || 0,
-        providerUsed: 'GEMINI',
-        modelUsed: modelName
       }
     }
 
@@ -104,7 +172,7 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
           max_tokens: input.maxTokens,
           temperature: input.temperature,
           system: input.systemPrompt,
-          messages: input.messages
+          messages: input.messages.map((m) => ({ role: m.role, content: m.content }))
         },
         {
           headers: {
@@ -112,7 +180,7 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
             'anthropic-version': '2023-06-01',
             'Content-Type': 'application/json'
           },
-          timeout: 25000
+          timeout: 22000
         }
       )
       const text =
@@ -125,8 +193,9 @@ export async function invokeLlmProvider(input: LlmCallInput): Promise<LlmCallOut
         modelUsed: modelName
       }
     }
-  } catch {
-    // Gracefully fall back to grounded catalog engine
+  } catch (err: any) {
+    // eslint-disable-next-line no-console
+    console.warn('[Cey-Bot AI] LLM provider error:', err?.response?.data || err?.message)
   }
 
   return null
