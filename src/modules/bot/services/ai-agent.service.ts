@@ -21,6 +21,7 @@ import {
   ResolvedAdProductContext
 } from './ad-mappings.service'
 import { invokeLlmProvider, LlmInlineImage } from './llm.service'
+import { whatsappClient } from './whatsapp.client'
 
 export interface MediaAction {
   type: 'IMAGE' | 'SIZE_CHART' | 'VIDEO'
@@ -69,7 +70,7 @@ function detectLanguage(text: string): string {
   if (/[\u0D80-\u0DFF]/.test(text)) return 'si'
   if (/[\u0B80-\u0BFF]/.test(text)) return 'ta'
   if (
-    /\b(kiyada|keeyada|thiyenawada|tiyenawada|meke|eka|ganna|ewanna|kohomada|puluwanda|pata|size eka|gana|aluth)\b/i.test(
+    /\b(kiyada|keeyada|thiyenawada|tiyenawada|tynwada|tynwda|meke|eka|ganna|ewanna|kohomada|puluwanda|pata|size eka|gana|aluth|wena|twa|thawa|wlin|walin|one|ona|onna)\b/i.test(
       text
     )
   ) {
@@ -79,8 +80,14 @@ function detectLanguage(text: string): string {
 }
 
 function extractSizeTokens(text: string): string[] {
-  const matches = text.match(/\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL|FREE\s*SIZE)\b/gi) || []
-  return Array.from(new Set(matches.map((m) => m.toUpperCase().replace(/\s+/g, ' '))))
+  const tokens = new Set<string>()
+  const abbrev = text.match(/\b(XXS|XS|S|M|L|XL|XXL|2XL|3XL|FREE\s*SIZE)\b/gi) || []
+  for (const m of abbrev) tokens.add(m.toUpperCase().replace(/\s+/g, ' '))
+  if (/\bsmall\b/i.test(text)) tokens.add('S')
+  if (/\bmedium\b/i.test(text)) tokens.add('M')
+  if (/\blarge\b/i.test(text)) tokens.add('L')
+  if (/\bextra\s*large\b/i.test(text)) tokens.add('XL')
+  return Array.from(tokens)
 }
 
 function extractDesignCodes(text: string): string[] {
@@ -98,6 +105,12 @@ function isSimpleGreetingOrCasual(text: string): boolean {
 
 function asksForNewDesigns(text: string): boolean {
   return /(new\s*(design|designs|arrival|arrivals|collection|stock|dress|dresses|items?)|latest\s*(design|designs|collection|dress|items?)|aluth\s*(design|designs|ewaa?|dress|frock))/i.test(
+    text
+  )
+}
+
+function asksForOtherColors(text: string): boolean {
+  return /(wena\s*colou?rs?|twa\s*colou?rs?|thawa\s*colou?rs?|other\s*colou?rs?|more\s*colou?rs?|another\s*colou?r|available\s*colou?rs?|mona\s*pata|wena\s*pata)/i.test(
     text
   )
 }
@@ -143,8 +156,8 @@ function buildProductCatalogSnapshot(products: NormalizedProduct[]): string {
         : `  Price: ${formatPrice(p.minPrice)}${p.maxPrice > p.minPrice ? ` - ${formatPrice(p.maxPrice)}` : ''}`
 
       const imageLines = p.images
-        .slice(0, 6)
-        .map((img) => `    - [${img.color}] ${img.url}`)
+        .slice(0, 8)
+        .map((img) => `    - [Color: ${img.color}] ${img.url}`)
         .join('\n')
 
       return [
@@ -156,7 +169,7 @@ function buildProductCatalogSnapshot(products: NormalizedProduct[]): string {
         p.sizeChartText ? `  Size Chart Text: ${p.sizeChartText}` : null,
         p.sizeChartImageUrl ? `  Size Chart Image URL: ${p.sizeChartImageUrl}` : null,
         p.mediaVideoUrl ? `  Product Video URL: ${p.mediaVideoUrl}` : null,
-        imageLines ? `  Actual CeyRaa Product Image URLs:\n${imageLines}` : null
+        imageLines ? `  Actual CeyRaa Product Image URLs (send matching color photos!):\n${imageLines}` : null
       ]
         .filter(Boolean)
         .join('\n')
@@ -203,6 +216,7 @@ export const aiSalesAgent = {
   async generateDecision(params: {
     latestUserMessage: string
     inboundImage?: LlmInlineImage | null
+    repliedToContext?: { preview?: string | null; designCode?: string | null } | null
     conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>
     customerName?: string
     customerPhone?: string
@@ -246,8 +260,12 @@ export const aiSalesAgent = {
     const lowerMsg = params.latestUserMessage.toLowerCase()
     const sizesMentioned = extractSizeTokens(params.latestUserMessage)
     const wantsNewDesigns = asksForNewDesigns(params.latestUserMessage)
+    const wantsOtherColors = asksForOtherColors(params.latestUserMessage)
     const categoryQuery = detectCategoryQuery(params.latestUserMessage)
-    const isCasualGreeting = isSimpleGreetingOrCasual(params.latestUserMessage) && !params.inboundImage
+    const isCasualGreeting =
+      isSimpleGreetingOrCasual(params.latestUserMessage) &&
+      !params.inboundImage &&
+      !params.repliedToContext?.preview
 
     // 1. Escalation keywords check
     const escalationKeywords = settings?.escalationKeywords || [
@@ -262,7 +280,7 @@ export const aiSalesAgent = {
       (kw) => kw.trim() && lowerMsg.includes(kw.trim().toLowerCase())
     )
 
-    // 2. Resolve Ad / Post Mapping (includes ended ads & pre-filled text!)
+    // 2. Resolve Ad / Post Mapping
     let resolvedAd: ResolvedAdProductContext | null = null
     if (params.adMappingId) {
       const mapping = cleanMongoDoc<BotAdProductMapping>(
@@ -302,7 +320,7 @@ export const aiSalesAgent = {
         }
       : null
 
-    // 3. HUMAN-FIRST GATE: If it's a plain casual "Hi" / "Thanks" / accidental click with NO ad mapping & NO history/image, stay silent for human!
+    // 3. Plain casual greeting with no ad & no image -> stay silent for human
     if (
       isCasualGreeting &&
       !resolvedAd &&
@@ -334,7 +352,6 @@ export const aiSalesAgent = {
       }
     }
 
-    // 4. Escalation -> Stay silent or hand over cleanly for human
     if (matchedEscalation) {
       return {
         replyText: '',
@@ -362,10 +379,29 @@ export const aiSalesAgent = {
       }
     }
 
-    // 5. Query ONLY relevant live CeyRaa inventory (NEVER blindly attach random products on unmapped chats!)
+    // 4. Load live CeyRaa products relevant to this exact turn
     const groundedMap = new Map<string, NormalizedProduct>()
     const addProduct = (p: NormalizedProduct | null | undefined) => {
       if (p && p.id) groundedMap.set(p.id, p)
+    }
+
+    // 4a. HIGHEST PRIORITY: If customer swiped-replied to a specific product message (e.g. DR003)!
+    let repliedProduct: NormalizedProduct | null = null
+    const repliedCodes = [
+      ...(params.repliedToContext?.designCode ? [params.repliedToContext.designCode] : []),
+      ...extractDesignCodes(params.repliedToContext?.preview || '')
+    ]
+    for (const rCode of Array.from(new Set(repliedCodes))) {
+      const p = await catalogService.getProductByIdOrCode(rCode)
+      if (p) {
+        if (!repliedProduct) repliedProduct = p
+        addProduct(p)
+        toolCalls.push({
+          tool: 'resolveQuotedReplyProduct',
+          args: { code: rCode },
+          summary: `Customer replied directly to ${p.name} (${p.code})`
+        })
+      }
     }
 
     if (resolvedAd?.primaryProduct) {
@@ -373,12 +409,21 @@ export const aiSalesAgent = {
       resolvedAd.secondaryProducts.forEach(addProduct)
     }
 
-    // Explicit design codes mentioned now or earlier in thread
-    const mentionedCodes = [
-      ...extractDesignCodes(params.latestUserMessage),
-      ...(params.interestedProductCodes || [])
-    ]
-    for (const code of Array.from(new Set(mentionedCodes)).slice(0, 3)) {
+    // 4b. Design codes from current message, recent chat history (last 8 msgs), and lead's interested products
+    const recentHistoryText = params.conversationHistory
+      .slice(-8)
+      .map((m) => m.content)
+      .join(' ')
+    const recentHistoryCodes = extractDesignCodes(recentHistoryText)
+    const mentionedCodes = Array.from(
+      new Set([
+        ...extractDesignCodes(params.latestUserMessage),
+        ...recentHistoryCodes,
+        ...(params.interestedProductCodes || [])
+      ])
+    )
+    for (const code of mentionedCodes.slice(0, 6)) {
+      if (Array.from(groundedMap.values()).some((p) => p.code.toUpperCase() === code)) continue
       const stockRes = await catalogService.checkRealTimeStock({
         designIdOrCode: code,
         size: sizesMentioned[0]
@@ -394,7 +439,7 @@ export const aiSalesAgent = {
       }
     }
 
-    // Customer asked for new/latest designs ("new designs", "latest 3 options")
+    // 4c. Latest designs inquiry
     if (wantsNewDesigns) {
       const latest = await catalogService.getLatestProducts(3, true)
       latest.forEach(addProduct)
@@ -405,11 +450,13 @@ export const aiSalesAgent = {
       })
     }
 
-    // Customer asked for a category (pants, tops, dresses, shorts, etc.) or specific size ("mine is XXL")
-    if (categoryQuery || sizesMentioned.length > 0) {
+    // 4d. Category or size inquiry (only search broad catalog if NOT replying to a single specific dress)
+    if (!repliedProduct && (categoryQuery || sizesMentioned.length > 0)) {
       const matches = await catalogService.searchProducts({
-        category: categoryQuery && !['king', 'queen'].includes(categoryQuery) ? categoryQuery : undefined,
-        collection: categoryQuery && ['king', 'queen'].includes(categoryQuery) ? categoryQuery : undefined,
+        category:
+          categoryQuery && !['king', 'queen'].includes(categoryQuery) ? categoryQuery : undefined,
+        collection:
+          categoryQuery && ['king', 'queen'].includes(categoryQuery) ? categoryQuery : undefined,
         size: sizesMentioned[0],
         inStockOnly: true,
         limit: 8
@@ -422,16 +469,48 @@ export const aiSalesAgent = {
       })
     }
 
-    // Customer sent a screenshot/photo -> load compact catalog so Gemini Vision can identify it!
+    // 4e. VISUAL CATALOG MATCHING: When customer sends a photo/screenshot (e.g. saved from FB!),
+    // fetch actual lightweight CeyRaa product thumbnails so Gemini Vision can compare them side-by-side!
+    let referenceImages: LlmInlineImage[] = []
     let fullCatalogForVision = ''
     if (params.inboundImage) {
       const allDesigns = await catalogService.listProducts()
+      const candidateDesigns = (
+        categoryQuery
+          ? [
+              ...allDesigns.filter((p) =>
+                `${p.name} ${p.categoryName}`.toLowerCase().includes(categoryQuery)
+              ),
+              ...allDesigns
+            ]
+          : allDesigns
+      )
+        .filter((p, idx, arr) => arr.findIndex((x) => x.id === p.id) === idx)
+        .slice(0, 12)
+
+      candidateDesigns.forEach(addProduct)
+
+      // Fetch up to 10 lightweight Cloudinary thumbnails in parallel (~300px wide) for real visual matching!
+      const thumbPromises = candidateDesigns
+        .filter((p) => p.images[0]?.url)
+        .slice(0, 10)
+        .map(async (p) => {
+          const img = await whatsappClient.fetchImageAsBase64(p.images[0].url)
+          if (!img) return null
+          return {
+            base64: img.base64,
+            mimeType: img.mimeType,
+            label: `CEYRAA CATALOG ITEM [${p.code}] "${p.name}" (${p.categoryName}, ${formatPrice(p.minPrice)}, colors: ${p.availableColors.join(', ')})`
+          } as LlmInlineImage
+        })
+
+      referenceImages = (await Promise.all(thumbPromises)).filter(Boolean) as LlmInlineImage[]
       toolCalls.push({
-        tool: 'visionCatalogLookup',
-        args: { catalogCount: allDesigns.length },
-        summary: `Loaded ${allDesigns.length} CeyRaa designs for Gemini Vision matching`
+        tool: 'visualCatalogMatch',
+        args: { comparedThumbnails: referenceImages.length, totalCatalog: allDesigns.length },
+        summary: `Sent customer photo + ${referenceImages.length} real CeyRaa thumbnails to Gemini Vision`
       })
-      allDesigns.slice(0, 12).forEach(addProduct)
+
       fullCatalogForVision = allDesigns
         .slice(0, 40)
         .map(
@@ -441,63 +520,57 @@ export const aiSalesAgent = {
         .join('\n')
     }
 
-    // Keyword search if customer asked about something specific not yet matched
-    if (groundedMap.size === 0 && !isCasualGreeting) {
-      const searchWords = params.latestUserMessage
-        .replace(/[^a-zA-Z0-9\s]/g, ' ')
-        .split(/\s+/)
-        .filter(
-          (w) =>
-            w.length >= 3 &&
-            ![
-              'the', 'and', 'for', 'this', 'that', 'have', 'price', 'size', 'please',
-              'want', 'order', 'kiyada', 'thiyenawada', 'what', 'can', 'you', 'send',
-              'real', 'photo', 'photos', 'color', 'colour', 'another', 'other', 'mine'
-            ].includes(w.toLowerCase())
-        )
-      if (searchWords.length > 0) {
-        const found = await catalogService.searchProducts({
-          query: searchWords.slice(0, 3).join(' '),
-          limit: 5
-        })
-        if (found.length > 0) {
-          found.forEach(addProduct)
-          toolCalls.push({
-            tool: 'searchProducts',
-            args: { query: searchWords.slice(0, 3).join(' ') },
-            summary: `Found ${found.length} matching designs`
-          })
-        }
-      }
-    }
-
     const groundedProducts = Array.from(groundedMap.values())
     const allowedMediaUrls = collectAllowedMediaUrls(groundedProducts)
 
-    // 6. Call Gemini (Dual-Model Strong -> Free fallback, with Vision image if provided!)
+    // 5. Build production prompt for Gemini 3 Flash
     const kbContext = kbEntries.map((k) => `[${k.category}] ${k.title}: ${k.content}`).join('\n')
     const adContext = resolvedAd
-      ? `MAPPED AD / POST PRODUCT (Customer clicked this Ad/Post):
+      ? `MAPPED AD / POST PRODUCT:
 - Mapping: ${resolvedAd.mapping.name} (Matched by ${resolvedAd.matchedBy})
-- Primary Product: ${resolvedAd.mapping.primaryDesignName} (${resolvedAd.mapping.primaryDesignCode}, ID: ${resolvedAd.mapping.primaryDesignId})
-${resolvedAd.mapping.customGreeting ? `- Opening Pitch: ${resolvedAd.mapping.customGreeting}` : ''}
-${resolvedAd.mapping.promoNotes ? `- Promo Notes: ${resolvedAd.mapping.promoNotes}` : ''}`
-      : 'NO AD MAPPING MATCHED. Do NOT assume the customer clicked any ad or dress.'
+- Primary Product: ${resolvedAd.mapping.primaryDesignName} (${resolvedAd.mapping.primaryDesignCode})`
+      : 'NO AD MAPPING MATCHED.'
+
+    const repliedContextBlock = params.repliedToContext?.preview
+      ? `QUOTED REPLY CONTEXT (IMPORTANT! Customer swiped-replied directly to this earlier message):
+- Quoted Message: "${params.repliedToContext.preview}"
+${repliedProduct ? `- EXACT TARGET PRODUCT: ${repliedProduct.name} (${repliedProduct.code}) — Answer specifically about THIS product!` : ''}`
+      : 'Customer did NOT quote/reply to a specific earlier message.'
 
     const systemPrompt = `${settings?.systemPrompt || 'You are the CeyRaa WhatsApp AI sales representative.'}
 
-STRICT PRODUCTION RULES (CRITICAL — REAL CUSTOMERS!):
-1. ANSWER ONLY THE SPECIFIC QUESTION ASKED NOW. Never repeat an earlier ad/product intro if you already sent it in conversation history!
-2. IF YOU DO NOT KNOW THE EXACT ANSWER from the LIVE CEYRAA INVENTORY or STORE POLICIES below, OR if the customer's question/screenshot is ambiguous, personal, or casual/unrelated → SET "shouldStaySilent": true and "replyText": "". A human team member will reply. NEVER give a generic, vague, or guessed answer!
-3. If a human agent already replied earlier in the history (marked "[Human Agent]:"), continue naturally from what they said. Do NOT contradict or repeat them.
-4. If the customer asks for "new designs" / "latest", list ONLY the latest designs provided in LIVE CEYRAA INVENTORY (up to 3) with their exact prices, sizes, and actual image URLs.
-5. If the customer states their size (e.g. "mine is XXL") or asks for another color/dress/pant/top, check the exact sizes/colors in LIVE CEYRAA INVENTORY and reply with exact in-stock truth (or politely say that size is out of stock and show only truly in-stock alternatives).
-6. If the customer sent a photo/screenshot, compare it against the catalog. If you are NOT genuinely confident which CeyRaa product it is, set "shouldStaySilent": true so a human answers.
+SINGLISH / SRI LANKAN FASHION SHORTHAND GUIDE:
+- "small" / "S" = Size S, "medium" = M, "large" = L, "xxl" = XXL
+- "4k" / "2k" / "3k" = 4 pieces / 2 pieces / 3 pieces ("Small wlin 4k one.. tynwada" = "Need 4 pieces in Small, available?")
+- "wlin" / "walin" = from / in; "one" / "ona" = want / need; "tynwada" / "thiyenawada" / "tynwda" = is it available?
+- "wena colors?" / "twa colors tynwda" / "wena pata" = do you have other colors?
+- "me top eka kiyada" / "meke gana" = how much is this top/dress?
+
+STRICT PRODUCTION RULES:
+1. CLARIFY INSTEAD OF SILENCE WHEN MULTIPLE DRESSES WERE JUST SHOWN:
+   - If the customer asks a real buying/stock/size/quantity question (e.g. "Small wlin 4k one.. tynwada" or "M size thiyenawada") right after multiple products were shown in chat AND they didn't specify which design -> DO NOT stay silent!
+   - Warmly ask a short clarifying question in their language listing the recently shown designs by name & code (e.g. "Sure dear! Mona design ekenda Small size 4k balanne — Keyhole Mandarin-Collar Top (ET001) da, Button-Front Collared Mini Dress (DR003) da? Photo ekata reply karanna hari code eka ewanna, mama danma stock balala kiyannam!").
+2. OTHER COLORS REQUESTS ("Wena colors?", "Meke twa colors tynwda"):
+   - Check the exact target product's variants in LIVE CEYRAA INVENTORY.
+   - List ALL available colors & in-stock sizes clearly.
+   - ALWAYS include the actual CeyRaa image URLs from that product's "Actual CeyRaa Product Image URLs" for EVERY other available color in "mediaActions" so the customer sees real photos of all colors!
+   - If only 1 color exists in CeyRaa inventory, clearly say only that color is available right now.
+3. CUSTOMER PHOTO / SCREENSHOT MATCHING:
+   - You are given the customer's photo AND labeled real CEYRAA CATALOG ITEM reference thumbnails.
+   - Visually compare garment silhouette, neckline, buttons, sleeves, pattern, fabric, and color!
+   - If it clearly matches one of the CEYRAA CATALOG ITEM thumbnails, identify it by exact Name & Code, share its exact price, available colors, in-stock sizes, and answer their question (and send other color photos if they asked for colors)!
+   - ONLY set "shouldStaySilent": true if the photo genuinely does NOT match any CeyRaa item or is too blurry/ambiguous.
+4. QUOTED REPLIES:
+   - If QUOTED REPLY CONTEXT names an EXACT TARGET PRODUCT, answer ONLY about that exact product!
+5. HUMAN CONTINUATION:
+   - Continue smoothly from any "[Human Agent]:" messages in history. Never repeat earlier intros.
+6. WHEN TO STAY SILENT ("shouldStaySilent": true):
+   - ONLY stay silent when: (a) pure casual/unrelated chat, (b) customer photo doesn't match any CeyRaa product, or (c) question requires info not in inventory/policies (e.g., custom tailoring, dispute, refund).
 7. ACCURATE INTENT SCORING:
-   - Plain greeting / accidental click / vague chat: intentScore = 10, suggestedLeadStatus = "NEW_LEAD"
-   - General browsing / asking new designs: intentScore = 30-40, suggestedLeadStatus = "INTERESTED"
-   - Asking specific product price, size, color, real photos: intentScore = 55-65, suggestedLeadStatus = "INTERESTED" or "CONSIDERING"
-   - Confirming order / giving delivery details: intentScore = 85-95, suggestedLeadStatus = "QUALIFIED" or "ORDER_PENDING"
+   - Plain greeting / accidental click: 10 (NEW_LEAD)
+   - New designs / browsing: 30-40 (INTERESTED)
+   - Asking specific price, colors, stock, quantity (e.g. "4k one"): 60-75 (INTERESTED / QUALIFIED)
+   - Ready to order / sharing delivery details: 85-95 (QUALIFIED / ORDER_PENDING)
 
 BRAND: ${settings?.brandName || 'CeyRaa'} | TONE: ${settings?.responseTone || 'friendly-professional'}
 CUSTOMER: ${params.customerName || 'Unknown'} (${params.customerPhone || 'Unknown'}) | LANGUAGE: ${language}
@@ -509,9 +582,11 @@ ${kbContext || 'None'}
 
 ${adContext}
 
+${repliedContextBlock}
+
 LIVE CEYRAA INVENTORY (SINGLE SOURCE OF TRUTH — NEVER INVENT PRICES, STOCK, OR IMAGE URLS):
 ${buildProductCatalogSnapshot(groundedProducts)}
-${fullCatalogForVision ? `\nFULL CATALOG DIRECTORY (FOR PHOTO/SCREENSHOT IDENTIFICATION):\n${fullCatalogForVision}` : ''}
+${fullCatalogForVision ? `\nFULL CATALOG DIRECTORY:\n${fullCatalogForVision}` : ''}
 
 EXISTING ORDER DRAFT:
 ${params.existingOrderDraft ? JSON.stringify(params.existingOrderDraft) : 'None'}
@@ -520,18 +595,18 @@ Return ONLY valid JSON:
 {
   "shouldStaySilent": false,
   "silenceReason": null,
-  "replyText": "Exact, specific, concise WhatsApp reply (empty string if shouldStaySilent is true).",
+  "replyText": "Exact, warm, concise WhatsApp reply in customer's language (empty string if shouldStaySilent is true).",
   "detectedLanguage": "en | si | singlish | ta",
-  "detectedIntent": "casual_greeting | new_designs | product_inquiry | price_inquiry | size_check | color_check | photo_request | delivery_policy | order_intent | objection | unclear_needs_human",
+  "detectedIntent": "clarify_product | color_check | size_stock_check | photo_match | new_designs | product_inquiry | price_inquiry | delivery_policy | order_intent | unclear_needs_human",
   "intentScore": 10,
   "suggestedLeadStatus": "NEW_LEAD | INTERESTED | QUALIFIED | CONSIDERING | FOLLOW_UP_REQUIRED | ORDER_PENDING | LOST",
   "extractedPreferences": { "sizes": [], "colors": [], "interestedDesignCodes": [] },
-  "mediaActions": [{ "type": "IMAGE | SIZE_CHART | VIDEO", "url": "EXACT URL from LIVE CEYRAA INVENTORY above", "caption": "short caption", "designCode": "CODE" }],
+  "mediaActions": [{ "type": "IMAGE | SIZE_CHART | VIDEO", "url": "EXACT URL from LIVE CEYRAA INVENTORY above", "caption": "Product Name (CODE) - Color", "designCode": "CODE" }],
   "orderDraftUpdate": null or { "customerName": "", "phone1": "", "phone2": "", "deliveryAddress": "", "notes": "", "designId": "", "designCode": "", "designName": "", "categoryId": "", "categoryName": "", "color": "", "size": "", "quantity": 1, "unitPrice": 0, "readyToSubmit": false },
   "followupTrigger": null | "NO_REPLY_AFTER_SIZE_CHART" | "NO_REPLY_AFTER_PHOTOS" | "INTERESTED_NO_ORDER" | "INCOMPLETE_ORDER",
   "shouldEscalate": false,
   "escalationReason": null,
-  "confidence": 0.0
+  "confidence": 0.9
 }`
 
     const llmRes = await invokeLlmProvider({
@@ -539,14 +614,15 @@ Return ONLY valid JSON:
       model,
       apiKey: decryptedApiKey,
       temperature: settings?.temperature ?? 0.3,
-      maxTokens: settings?.maxTokens ?? 800,
+      maxTokens: Math.max(2048, settings?.maxTokens ?? 2048),
       systemPrompt,
       messages: [
         ...params.conversationHistory.slice(-14),
         {
           role: 'user',
           content: params.latestUserMessage,
-          image: params.inboundImage || null
+          image: params.inboundImage || null,
+          referenceImages
         }
       ]
     })
@@ -554,19 +630,38 @@ Return ONLY valid JSON:
     if (llmRes?.rawText) {
       const parsed = safeParseJsonObject(llmRes.rawText)
       if (parsed && typeof parsed === 'object') {
-        const confidence = Number(parsed.confidence ?? 0.75)
+        const confidence = Number(parsed.confidence ?? 0.8)
         const shouldStaySilent =
           Boolean(parsed.shouldStaySilent) ||
           !parsed.replyText ||
           !String(parsed.replyText).trim() ||
-          confidence < 0.65
+          confidence < 0.6
 
         const safeMedia: MediaAction[] =
           !shouldStaySilent && Array.isArray(parsed.mediaActions)
             ? parsed.mediaActions
                 .filter((m: any) => m && typeof m.url === 'string' && allowedMediaUrls.has(m.url))
-                .slice(0, 4)
+                .slice(0, 5)
             : []
+
+        // Guarantee other-color photos are attached if customer asked for colors on a known product!
+        if (!shouldStaySilent && wantsOtherColors && safeMedia.length === 0) {
+          const targetProd =
+            repliedProduct ||
+            groundedProducts.find((p) =>
+              (parsed.extractedPreferences?.interestedDesignCodes || []).includes(p.code)
+            )
+          if (targetProd && targetProd.images.length > 0) {
+            for (const img of targetProd.images.slice(0, 4)) {
+              safeMedia.push({
+                type: 'IMAGE',
+                url: img.url,
+                caption: `${targetProd.name} (${targetProd.code}) - ${img.color}`,
+                designCode: targetProd.code
+              })
+            }
+          }
+        }
 
         const suggestedStatus: LeadStatus = ALL_LEAD_STATUSES.includes(parsed.suggestedLeadStatus)
           ? parsed.suggestedLeadStatus
@@ -587,7 +682,10 @@ Return ONLY valid JSON:
             : undefined,
           detectedLanguage: parsed.detectedLanguage || language,
           detectedIntent: parsed.detectedIntent || 'unclear_needs_human',
-          intentScore: Math.max(0, Math.min(100, Number(parsed.intentScore ?? (shouldStaySilent ? 15 : 40)))),
+          intentScore: Math.max(
+            0,
+            Math.min(100, Number(parsed.intentScore ?? (shouldStaySilent ? 15 : 45)))
+          ),
           suggestedLeadStatus: suggestedStatus,
           extractedPreferences: {
             sizes: Array.isArray(parsed.extractedPreferences?.sizes)
@@ -596,9 +694,13 @@ Return ONLY valid JSON:
             colors: Array.isArray(parsed.extractedPreferences?.colors)
               ? parsed.extractedPreferences.colors
               : [],
-            interestedDesignCodes: Array.isArray(parsed.extractedPreferences?.interestedDesignCodes)
+            interestedDesignCodes: Array.isArray(
+              parsed.extractedPreferences?.interestedDesignCodes
+            )
               ? parsed.extractedPreferences.interestedDesignCodes
-              : []
+              : repliedProduct
+                ? [repliedProduct.code]
+                : []
           },
           mediaActions: safeMedia,
           orderDraftUpdate: shouldStaySilent ? null : parsed.orderDraftUpdate || null,
@@ -618,11 +720,86 @@ Return ONLY valid JSON:
       }
     }
 
-    // 7. STRICT NO-KEY / FALLBACK ENGINE (Never hallucinates, stays silent when unsure!)
-    // Only reply in fallback mode when we have 100% concrete catalog facts for a specific request:
-    //   (a) Mapped Ad click first contact, (b) "new designs" request, (c) explicit delivery policy, or (d) exact matched product + specific question
-    const asksDelivery = /(delivery|cod|courier|return|exchange|shipping)/i.test(lowerMsg)
-    const primaryProduct = resolvedAd?.primaryProduct || (mentionedCodes.length > 0 ? groundedProducts[0] : null)
+    // 6. SMART FALLBACK (if LLM API temporarily unreachable)
+    // 6a. Quoted reply asking for other colors ("Wena colors?") -> send all color photos!
+    if (repliedProduct && wantsOtherColors) {
+      const colorLines = repliedProduct.variants
+        .map(
+          (v) =>
+            `• *${v.color}*: ${v.sizes
+              .filter((s) => s.quantity > 0)
+              .map((s) => `${s.size} (${s.quantity} left)`)
+              .join(', ') || 'Out of stock'}`
+        )
+        .join('\n')
+      return {
+        replyText: `*${repliedProduct.name}* (${repliedProduct.code}) available colours menna:\n\n${colorLines}\n\nPrice: *${formatPrice(repliedProduct.minPrice)}*`,
+        shouldStaySilent: false,
+        detectedLanguage: language,
+        detectedIntent: 'color_check',
+        intentScore: 60,
+        suggestedLeadStatus: 'INTERESTED',
+        extractedPreferences: {
+          sizes: sizesMentioned,
+          colors: [],
+          interestedDesignCodes: [repliedProduct.code]
+        },
+        mediaActions: repliedProduct.images.slice(0, 4).map((img) => ({
+          type: 'IMAGE',
+          url: img.url,
+          caption: `${repliedProduct.name} (${repliedProduct.code}) - ${img.color}`,
+          designCode: repliedProduct.code
+        })),
+        orderDraftUpdate: null,
+        followupTrigger: 'NO_REPLY_AFTER_PHOTOS',
+        shouldEscalate: false,
+        confidence: 0.9,
+        toolCalls,
+        providerUsed: 'MOCK',
+        modelUsed: 'grounded-catalog-fallback',
+        promptTokens: 0,
+        completionTokens: 0,
+        latencyMs: Date.now() - started,
+        groundedProducts,
+        resolvedAdMapping: resolvedAdSummary
+      }
+    }
+
+    // 6b. Customer asked size/quantity after multiple products shown -> clarify which dress!
+    if (
+      !repliedProduct &&
+      (sizesMentioned.length > 0 || /\b\d+k?\b/.test(lowerMsg)) &&
+      recentHistoryCodes.length >= 2 &&
+      groundedProducts.length >= 2
+    ) {
+      const choices = groundedProducts
+        .filter((p) => recentHistoryCodes.includes(p.code.toUpperCase()))
+        .slice(0, 3)
+        .map((p) => `• *${p.name}* (${p.code})`)
+        .join('\n')
+      return {
+        replyText: `Sure dear! Mona design ekenda balanne?\n\n${choices}\n\nPhoto ekata reply karanna hari code eka ewanna, mama danma live stock check karala kiyannam!`,
+        shouldStaySilent: false,
+        detectedLanguage: language,
+        detectedIntent: 'clarify_product',
+        intentScore: 60,
+        suggestedLeadStatus: 'INTERESTED',
+        extractedPreferences: { sizes: sizesMentioned, colors: [], interestedDesignCodes: [] },
+        mediaActions: [],
+        orderDraftUpdate: null,
+        followupTrigger: null,
+        shouldEscalate: false,
+        confidence: 0.85,
+        toolCalls,
+        providerUsed: 'MOCK',
+        modelUsed: 'grounded-catalog-fallback',
+        promptTokens: 0,
+        completionTokens: 0,
+        latencyMs: Date.now() - started,
+        groundedProducts,
+        resolvedAdMapping: resolvedAdSummary
+      }
+    }
 
     if (wantsNewDesigns && groundedProducts.length > 0) {
       const latest3 = groundedProducts.slice(0, 3)
@@ -663,73 +840,6 @@ Return ONLY valid JSON:
       }
     }
 
-    if (asksDelivery && !primaryProduct) {
-      return {
-        replyText: `Delivery: ${policies.deliveryPolicy}\nReturns/Exchange: ${policies.returnPolicy}`,
-        shouldStaySilent: false,
-        detectedLanguage: language,
-        detectedIntent: 'delivery_policy',
-        intentScore: 45,
-        suggestedLeadStatus: 'INTERESTED',
-        extractedPreferences: { sizes: sizesMentioned, colors: [], interestedDesignCodes: [] },
-        mediaActions: [],
-        orderDraftUpdate: null,
-        followupTrigger: null,
-        shouldEscalate: false,
-        confidence: 0.9,
-        toolCalls,
-        providerUsed: 'MOCK',
-        modelUsed: 'grounded-catalog-fallback',
-        promptTokens: 0,
-        completionTokens: 0,
-        latencyMs: Date.now() - started,
-        groundedProducts,
-        resolvedAdMapping: resolvedAdSummary
-      }
-    }
-
-    if (primaryProduct && params.conversationHistory.length === 0) {
-      const priceText = primaryProduct.offer?.active
-        ? `${formatPrice(primaryProduct.offer.offerPrice)} (${primaryProduct.offer.discountPercentage}% OFF)`
-        : formatPrice(primaryProduct.minPrice)
-      return {
-        replyText: `${resolvedAd?.mapping.customGreeting || `Hi! Thanks for asking about *${primaryProduct.name}* (${primaryProduct.code}).`}\n\n• Price: *${priceText}*\n• Colours: ${primaryProduct.availableColors.join(', ')}\n• In-Stock Sizes: ${primaryProduct.inStockSizes.join(', ') || 'Out of stock'}`,
-        shouldStaySilent: false,
-        detectedLanguage: language,
-        detectedIntent: 'product_inquiry',
-        intentScore: 40,
-        suggestedLeadStatus: 'INTERESTED',
-        extractedPreferences: {
-          sizes: sizesMentioned,
-          colors: [],
-          interestedDesignCodes: [primaryProduct.code]
-        },
-        mediaActions: primaryProduct.images[0]?.url
-          ? [
-              {
-                type: 'IMAGE',
-                url: primaryProduct.images[0].url,
-                caption: `${primaryProduct.name} (${primaryProduct.code})`,
-                designCode: primaryProduct.code
-              }
-            ]
-          : [],
-        orderDraftUpdate: null,
-        followupTrigger: 'NO_REPLY_AFTER_PHOTOS',
-        shouldEscalate: false,
-        confidence: 0.85,
-        toolCalls,
-        providerUsed: 'MOCK',
-        modelUsed: 'grounded-catalog-fallback',
-        promptTokens: 0,
-        completionTokens: 0,
-        latencyMs: Date.now() - started,
-        groundedProducts,
-        resolvedAdMapping: resolvedAdSummary
-      }
-    }
-
-    // Otherwise stay silent — NEVER send a dumb/repeated answer!
     return {
       replyText: '',
       shouldStaySilent: true,
@@ -795,8 +905,20 @@ Return ONLY valid JSON:
             : m.content || ''
       }))
 
+    let inboundImage: LlmInlineImage | null = null
+    const recentImgMsg = [...messages]
+      .reverse()
+      .find((m) => m.direction === 'INBOUND' && m.messageType === 'IMAGE' && m.mediaUrl)
+    if (recentImgMsg?.mediaUrl) {
+      inboundImage = await whatsappClient.fetchImageAsBase64(recentImgMsg.mediaUrl)
+    }
+
     return this.generateDecision({
       latestUserMessage,
+      inboundImage,
+      repliedToContext: lastInbound?.replyToPreview
+        ? { preview: lastInbound.replyToPreview, designCode: lastInbound.replyToDesignCode }
+        : null,
       conversationHistory: history,
       customerName: customer?.name || customer?.profileName || undefined,
       customerPhone: customer?.phone,
