@@ -187,7 +187,7 @@ async function runBotInitialization(): Promise<void> {
     const defaultSettings: BotAiSettings = {
       id: 'default',
       provider: (process.env.AI_PROVIDER as AiProvider) || 'GEMINI',
-      model: process.env.AI_MODEL || 'gemini-2.5-flash',
+      model: process.env.GEMINI_STRONG_MODEL || process.env.AI_MODEL || 'gemini-3-flash-preview',
       apiKeyEncrypted: null,
       temperature: 0.4,
       maxTokens: 800,

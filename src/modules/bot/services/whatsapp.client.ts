@@ -149,6 +149,31 @@ class WhatsAppCloudClient {
       // ignore non-critical read receipt failure
     }
   }
+
+  async downloadMedia(mediaId: string): Promise<{ base64: string; mimeType: string } | null> {
+    if (!this.isConfigured() || !mediaId) return null
+    try {
+      const version = process.env.WHATSAPP_API_VERSION || 'v25.0'
+      const metaRes = await axios.get(`https://graph.facebook.com/${version}/${mediaId}`, {
+        headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}` },
+        timeout: 8000
+      })
+      const mediaUrl = metaRes.data?.url
+      const mimeType = metaRes.data?.mime_type || 'image/jpeg'
+      if (!mediaUrl) return null
+
+      const fileRes = await axios.get(mediaUrl, {
+        headers: { Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}` },
+        responseType: 'arraybuffer',
+        timeout: 12000
+      })
+      const buf = Buffer.from(fileRes.data)
+      if (buf.length > 4 * 1024 * 1024) return null // Keep serverless payloads safe (<4MB)
+      return { base64: buf.toString('base64'), mimeType }
+    } catch {
+      return null
+    }
+  }
 }
 
 export const whatsappClient = new WhatsAppCloudClient()

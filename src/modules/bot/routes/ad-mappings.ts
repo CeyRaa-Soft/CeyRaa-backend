@@ -9,7 +9,7 @@ import {
 import { requireBotAuth, requireBotRole } from '../lib/auth'
 import { generateId } from '../lib/crypto'
 import type { BotAdProductMapping } from '../types'
-import { resolveAdProductMapping } from '../services/ad-mappings.service'
+import { inspectAdInput } from '../services/ad-mappings.service'
 import { catalogService } from '../services/catalog.service'
 
 const router = Router()
@@ -73,10 +73,15 @@ router.get('/', async (req, res, next) => {
   }
 })
 
-router.post('/test-resolve', async (req, res, next) => {
+// Step 1 of Ad-to-Product Mapping: Fetch & Identify pasted Ad ID, Post URL, or Post Description
+router.post('/inspect-input', async (req, res, next) => {
   try {
-    const result = await resolveAdProductMapping(req.body || {})
-    return res.json({ matched: Boolean(result), result })
+    const parsed = z.object({ input: z.string().min(3, 'Paste an Ad ID, Post URL, or Post Description') }).safeParse(req.body)
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Input required' })
+    }
+    const inspected = await inspectAdInput(parsed.data.input)
+    return res.json(inspected)
   } catch (err) {
     return next(err)
   }

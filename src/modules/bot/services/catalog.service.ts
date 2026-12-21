@@ -153,6 +153,12 @@ export const catalogService = {
     return designs.map((d) => normalizeDesign(d, catMap))
   },
 
+  async getLatestProducts(limit = 3, inStockOnly = true): Promise<NormalizedProduct[]> {
+    const all = await this.listProducts()
+    const filtered = inStockOnly ? all.filter((p) => p.totalStock > 0) : all
+    return filtered.slice(0, limit)
+  },
+
   async getProductByIdOrCode(idOrCode: string): Promise<NormalizedProduct | null> {
     const trimmed = idOrCode.trim()
     if (!trimmed) return null

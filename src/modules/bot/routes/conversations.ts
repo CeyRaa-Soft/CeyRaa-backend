@@ -265,15 +265,15 @@ router.post('/:id/messages', async (req, res, next) => {
           lastMessageAt: now,
           lastMessagePreview: preview.slice(0, 120),
           unreadCount: 0,
-          updatedAt: now,
-          ...(data.pauseAiOnManualReply
-            ? {
-                aiEnabled: false,
-                handlerMode: 'HUMAN',
-                aiPausedAt: now,
-                aiPausedById: req.botUser?.userId || null
-              }
-            : {})
+          handlerMode: 'HUMAN',
+          aiEnabled: false,
+          aiLockedOff: false,
+          needsHumanAttention: false,
+          escalationReason: null,
+          lastHumanReplyAt: now,
+          aiPausedAt: now,
+          aiPausedById: req.botUser?.userId || null,
+          updatedAt: now
         }
       }
     )
@@ -299,8 +299,11 @@ router.patch('/:id/ai-toggle', async (req, res, next) => {
       {
         $set: {
           aiEnabled: parsed.data.aiEnabled,
+          aiLockedOff: !parsed.data.aiEnabled,
           handlerMode: parsed.data.aiEnabled ? 'AI' : 'HUMAN',
           status: parsed.data.aiEnabled ? 'OPEN' : 'PENDING_HUMAN',
+          needsHumanAttention: false,
+          lastHumanReplyAt: parsed.data.aiEnabled ? null : existing.lastHumanReplyAt || null,
           aiPausedAt: parsed.data.aiEnabled ? null : now,
           aiPausedById: parsed.data.aiEnabled ? null : req.botUser?.userId || null,
           escalationReason: parsed.data.aiEnabled

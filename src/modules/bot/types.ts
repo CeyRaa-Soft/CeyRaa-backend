@@ -196,6 +196,9 @@ export interface BotConversation {
   status: ConversationStatus
   handlerMode: HandlerMode
   aiEnabled: boolean
+  aiLockedOff?: boolean
+  needsHumanAttention?: boolean
+  lastHumanReplyAt?: string | null
   aiPausedAt?: string | null
   aiPausedById?: string | null
   escalationReason?: string | null
