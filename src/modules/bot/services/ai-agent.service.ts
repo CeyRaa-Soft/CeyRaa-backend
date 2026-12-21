@@ -155,9 +155,24 @@ function buildProductCatalogSnapshot(products: NormalizedProduct[]): string {
         ? `  OFFER ACTIVE: ${p.offer.discountPercentage}% OFF! Original ${formatPrice(p.offer.originalPrice)} -> Offer ${formatPrice(p.offer.offerPrice)}`
         : `  Price: ${formatPrice(p.minPrice)}${p.maxPrice > p.minPrice ? ` - ${formatPrice(p.maxPrice)}` : ''}`
 
-      const imageLines = p.images
-        .slice(0, 8)
-        .map((img) => `    - [Color: ${img.color}] ${img.url}`)
+      // Group images BY COLOR so NO color variant is ever cut off when a design has multiple photos per color!
+      const imagesByColor = new Map<string, string[]>()
+      for (const img of p.images) {
+        const key = img.color || 'Default'
+        const list = imagesByColor.get(key) || []
+        if (list.length < 2) list.push(img.url) // up to 2 photos (e.g. front/back) per color
+        imagesByColor.set(key, list)
+      }
+      // Ensure every variant color is represented (fallback to swatchUrl if gallery image missing)
+      for (const v of p.variants) {
+        if (!imagesByColor.has(v.color) && v.swatchUrl) {
+          imagesByColor.set(v.color, [v.swatchUrl])
+        }
+      }
+      const imageLines = Array.from(imagesByColor.entries())
+        .map(([color, urls]) =>
+          urls.map((u, idx) => `    - [Color: ${color}${idx === 0 ? ' - Main' : ' - View 2'}] ${u}`).join('\n')
+        )
         .join('\n')
 
       return [
@@ -181,6 +196,7 @@ function collectAllowedMediaUrls(products: NormalizedProduct[]): Set<string> {
   const allowed = new Set<string>()
   for (const p of products) {
     for (const img of p.images) if (img.url) allowed.add(img.url)
+    for (const v of p.variants) if (v.swatchUrl) allowed.add(v.swatchUrl)
     if (p.sizeChartImageUrl) allowed.add(p.sizeChartImageUrl)
     if (p.mediaVideoUrl) allowed.add(p.mediaVideoUrl)
   }
@@ -551,10 +567,10 @@ STRICT PRODUCTION RULES:
    - If the customer asks a real buying/stock/size/quantity question (e.g. "Small wlin 4k one.. tynwada" or "M size thiyenawada") right after multiple products were shown in chat AND they didn't specify which design -> DO NOT stay silent!
    - Warmly ask a short clarifying question in their language listing the recently shown designs by name & code (e.g. "Sure dear! Mona design ekenda Small size 4k balanne — Keyhole Mandarin-Collar Top (ET001) da, Button-Front Collared Mini Dress (DR003) da? Photo ekata reply karanna hari code eka ewanna, mama danma stock balala kiyannam!").
 2. OTHER COLORS REQUESTS ("Wena colors?", "Meke twa colors tynwda"):
-   - Check the exact target product's variants in LIVE CEYRAA INVENTORY.
-   - List ALL available colors & in-stock sizes clearly.
-   - ALWAYS include the actual CeyRaa image URLs from that product's "Actual CeyRaa Product Image URLs" for EVERY other available color in "mediaActions" so the customer sees real photos of all colors!
-   - If only 1 color exists in CeyRaa inventory, clearly say only that color is available right now.
+   - Check EVERY color variant of the target product in LIVE CEYRAA INVENTORY — NEVER skip any color!
+   - List ALL available colors (total count & every color name with its in-stock sizes).
+   - ALWAYS include 1 Main image URL per color from "Actual CeyRaa Product Image URLs" in "mediaActions" for EVERY color (e.g. if 4 colors exist, include all 4 colors' Main photos — do not send 3 photos of the same color and skip another!).
+   - NEVER say robotic system phrases like "Quoted message eke thiyena" — speak naturally like a boutique stylist ("Keyhole Mandarin-Collar Top (ET001) eke...").
 3. CUSTOMER PHOTO / SCREENSHOT MATCHING:
    - You are given the customer's photo AND labeled real CEYRAA CATALOG ITEM reference thumbnails.
    - Visually compare garment silhouette, neckline, buttons, sleeves, pattern, fabric, and color!
@@ -641,18 +657,22 @@ Return ONLY valid JSON:
           !shouldStaySilent && Array.isArray(parsed.mediaActions)
             ? parsed.mediaActions
                 .filter((m: any) => m && typeof m.url === 'string' && allowedMediaUrls.has(m.url))
-                .slice(0, 5)
+                .slice(0, 6)
             : []
 
-        // Guarantee other-color photos are attached if customer asked for colors on a known product!
+        // Guarantee 1 photo PER COLOR is attached if customer asked for colors on a known product!
         if (!shouldStaySilent && wantsOtherColors && safeMedia.length === 0) {
           const targetProd =
             repliedProduct ||
             groundedProducts.find((p) =>
               (parsed.extractedPreferences?.interestedDesignCodes || []).includes(p.code)
             )
-          if (targetProd && targetProd.images.length > 0) {
-            for (const img of targetProd.images.slice(0, 4)) {
+          if (targetProd) {
+            const seenColors = new Set<string>()
+            for (const img of targetProd.images) {
+              const cKey = img.color.toLowerCase()
+              if (seenColors.has(cKey)) continue
+              seenColors.add(cKey)
               safeMedia.push({
                 type: 'IMAGE',
                 url: img.url,
