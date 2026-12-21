@@ -660,7 +660,7 @@ export const whatsappOrchestrator = {
         createdAt: replyTime
       } as BotMessage)
 
-      for (const media of decision.mediaActions.slice(0, 5)) {
+      for (const media of decision.mediaActions.slice(0, 6)) {
         outSeq++
         const mRes =
           media.type === 'VIDEO'
