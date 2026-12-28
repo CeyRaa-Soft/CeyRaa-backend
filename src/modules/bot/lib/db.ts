@@ -27,7 +27,8 @@ export const BOT_COLLECTIONS = {
   aiSettings: 'bot_ai_settings',
   kbEntries: 'bot_kb_entries',
   waTemplates: 'bot_wa_templates',
-  auditLogs: 'bot_audit_logs'
+  auditLogs: 'bot_audit_logs',
+  pushSubscriptions: 'bot_push_subscriptions'
 } as const
 
 export const DEFAULT_SYSTEM_PROMPT = `You are the official AI Sales Representative for CeyRaa, a stylish Sri Lankan clothing brand offering Queen's Wardrobe and King's Wardrobe collections.
@@ -89,7 +90,8 @@ async function runBotInitialization(): Promise<void> {
     settingsCol,
     kbCol,
     tplCol,
-    auditCol
+    auditCol,
+    pushCol
   ] = await Promise.all([
     getBotCollection('users'),
     getBotCollection('customers'),
@@ -106,7 +108,8 @@ async function runBotInitialization(): Promise<void> {
     getBotCollection('aiSettings'),
     getBotCollection('kbEntries'),
     getBotCollection('waTemplates'),
-    getBotCollection('auditLogs')
+    getBotCollection('auditLogs'),
+    getBotCollection('pushSubscriptions')
   ])
 
   // Create indexes (idempotent in MongoDB)
@@ -143,7 +146,8 @@ async function runBotInitialization(): Promise<void> {
     ordersCol.createIndex({ orderNumber: 1 }, { unique: true }),
     ordersCol.createIndex({ status: 1, createdAt: -1 }),
     aiLogsCol.createIndex({ conversationId: 1, createdAt: -1 }),
-    auditCol.createIndex({ createdAt: -1 })
+    auditCol.createIndex({ createdAt: -1 }),
+    pushCol.createIndex({ endpoint: 1 }, { unique: true })
   ]).catch(() => undefined)
 
   const now = new Date().toISOString()
@@ -225,6 +229,7 @@ async function runBotInitialization(): Promise<void> {
         'call me',
         'wrong item'
       ],
+      ignoredPhones: [],
       escalationConditions: {
         escalateOnLowConfidenceBelow: 0.45,
         escalateOnOrderSyncFailure: true
@@ -232,10 +237,10 @@ async function runBotInitialization(): Promise<void> {
       handoverMessage:
         'I am connecting you with a member of our CeyRaa team who will assist you right away!',
       deliveryPolicyText:
-        'Islandwide delivery across Sri Lanka within 2-4 working days. Standard delivery fee is LKR 400. Cash on Delivery (COD) and Bank Transfer accepted.',
+        'Islandwide delivery across Sri Lanka within 3 working days. Standard delivery fee is LKR 450 (free on selected dresses/offers). Cash on Delivery (COD) and Bank Transfer accepted.',
       returnPolicyText:
         'Size exchanges are accepted within 7 days of delivery for unworn items with original tags attached.',
-      defaultDeliveryCost: 400,
+      defaultDeliveryCost: 450,
       updatedAt: now
     }
     await settingsCol.insertOne(defaultSettings)
@@ -342,10 +347,10 @@ async function runBotInitialization(): Promise<void> {
         triggerEvent: 'NO_REPLY_AFTER_SIZE_CHART',
         targetStatuses: ['INTERESTED', 'CONSIDERING', 'FOLLOW_UP_REQUIRED'],
         delayMinutes: 180,
-        maxAttempts: 2,
-        useAiPersonalization: true,
+        maxAttempts: 1,
+        useAiPersonalization: false,
         messageTemplate:
-          'Hi {{customer_name}}, hope the size chart for {{product_name}} helped! Would you like me to check stock for your size or suggest the best fit?',
+          "Hi! Just a quick note from CeyRaa — we have limited stock left. If you're planning to buy, hurry before it sells out! 💛",
         waTemplateName: 'ceyraa_size_followup',
         waTemplateLanguage: 'en',
         isActive: true,
@@ -358,10 +363,10 @@ async function runBotInitialization(): Promise<void> {
         triggerEvent: 'NO_REPLY_AFTER_PHOTOS',
         targetStatuses: ['INTERESTED', 'CONSIDERING'],
         delayMinutes: 240,
-        maxAttempts: 2,
-        useAiPersonalization: true,
+        maxAttempts: 1,
+        useAiPersonalization: false,
         messageTemplate:
-          'Hi {{customer_name}}, what did you think of the {{product_name}} photos? Let me know which colour caught your eye and I can check your size right away!',
+          "Hi! Just a quick note from CeyRaa — we have limited stock left. If you're planning to buy, hurry before it sells out! 💛",
         waTemplateName: 'ceyraa_interest_checkin',
         waTemplateLanguage: 'en',
         isActive: true,
@@ -374,10 +379,10 @@ async function runBotInitialization(): Promise<void> {
         triggerEvent: 'INCOMPLETE_ORDER',
         targetStatuses: ['QUALIFIED', 'ORDER_PENDING'],
         delayMinutes: 60,
-        maxAttempts: 2,
-        useAiPersonalization: true,
+        maxAttempts: 1,
+        useAiPersonalization: false,
         messageTemplate:
-          'Hi {{customer_name}}, just checking in on your {{product_name}} order! Share your delivery address & phone number whenever ready so we can reserve your piece.',
+          "Hi! We have limited stock left at CeyRaa — share your name, address & phone number to reserve your order before it sells out! 💛",
         waTemplateName: 'ceyraa_order_incomplete',
         waTemplateLanguage: 'en',
         isActive: true,
@@ -386,14 +391,14 @@ async function runBotInitialization(): Promise<void> {
       },
       {
         id: generateId('frule'),
-        name: 'Interested Customer Check-in (20 hours)',
+        name: 'Interested Customer Check-in (12 hours)',
         triggerEvent: 'INTERESTED_NO_ORDER',
         targetStatuses: ['INTERESTED', 'QUALIFIED', 'FOLLOW_UP_REQUIRED'],
-        delayMinutes: 1200,
-        maxAttempts: 2,
-        useAiPersonalization: true,
+        delayMinutes: 720,
+        maxAttempts: 1,
+        useAiPersonalization: false,
         messageTemplate:
-          'Hi {{customer_name}}! Just a quick note from CeyRaa — {{product_name}} is still available right now. Would you like us to book it for Cash on Delivery?',
+          "Hi! Just a quick note from CeyRaa — we have limited stock left. If you're planning to buy, hurry before it sells out! 💛",
         waTemplateName: 'ceyraa_interest_checkin',
         waTemplateLanguage: 'en',
         isActive: true,

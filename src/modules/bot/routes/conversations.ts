@@ -331,4 +331,51 @@ router.patch('/:id/ai-toggle', async (req, res, next) => {
   }
 })
 
+// Mark/unmark a contact as Supplier / Internal Team (AI ignores organic chats, still handles Ad clicks!)
+router.patch('/:id/ignore-contact', async (req, res, next) => {
+  try {
+    const parsed = z.object({ isSupplierOrInternal: z.boolean() }).safeParse(req.body)
+    if (!parsed.success) return res.status(400).json({ error: 'isSupplierOrInternal required' })
+
+    const [convsCol, custCol] = await Promise.all([
+      getBotCollection('conversations'),
+      getBotCollection('customers')
+    ])
+    const conv = cleanMongoDoc<BotConversation>(await convsCol.findOne({ id: req.params.id }))
+    if (!conv) return res.status(404).json({ error: 'Conversation not found' })
+
+    const now = new Date().toISOString()
+    await custCol.updateOne(
+      { id: conv.customerId },
+      { $set: { isSupplierOrInternal: parsed.data.isSupplierOrInternal, updatedAt: now } }
+    )
+    if (parsed.data.isSupplierOrInternal) {
+      await convsCol.updateOne(
+        { id: conv.id },
+        {
+          $set: {
+            needsHumanAttention: false,
+            hasOrderAction: false,
+            escalationReason: null,
+            updatedAt: now
+          }
+        }
+      )
+    }
+
+    await recordBotAuditLog({
+      userId: req.botUser?.userId,
+      userName: req.botUser?.name,
+      action: parsed.data.isSupplierOrInternal ? 'MARK_SUPPLIER_IGNORE' : 'UNMARK_SUPPLIER_IGNORE',
+      entityType: 'Customer',
+      entityId: conv.customerId,
+      ipAddress: req.ip
+    })
+
+    return res.json({ ok: true, isSupplierOrInternal: parsed.data.isSupplierOrInternal })
+  } catch (err) {
+    return next(err)
+  }
+})
+
 export default router

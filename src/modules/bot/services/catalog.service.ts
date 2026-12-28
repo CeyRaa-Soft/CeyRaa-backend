@@ -325,11 +325,11 @@ export const catalogService = {
     return {
       deliveryPolicy:
         settings?.deliveryPolicyText ||
-        'Islandwide delivery across Sri Lanka within 2-4 working days. Cash on Delivery (COD) and Bank Transfer accepted.',
+        'Islandwide delivery across Sri Lanka within 3 working days. Standard delivery fee is LKR 450 (free on selected dresses/offers). Cash on Delivery (COD) and Bank Transfer accepted.',
       returnPolicy:
         settings?.returnPolicyText ||
         'Size exchanges are accepted within 7 days of delivery for unworn items with original tags.',
-      defaultDeliveryCost: Number(settings?.defaultDeliveryCost ?? 400)
+      defaultDeliveryCost: Number(settings?.defaultDeliveryCost ?? 450)
     }
   },
 

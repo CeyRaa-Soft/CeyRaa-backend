@@ -50,6 +50,7 @@ const aiSettingsSchema = z.object({
   businessHoursJson: z.any().optional(),
   afterHoursMessage: z.string().nullable().optional(),
   escalationKeywords: z.array(z.string()).optional(),
+  ignoredPhones: z.array(z.string()).optional(),
   handoverMessage: z.string().optional(),
   deliveryPolicyText: z.string().optional(),
   returnPolicyText: z.string().optional(),

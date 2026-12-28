@@ -120,10 +120,21 @@ router.patch('/:id/status', async (req, res, next) => {
     if (!parsed.success) return res.status(400).json({ error: 'Invalid status' })
 
     const ordersCol = await getBotCollection('orders')
+    const existing = cleanMongoDoc<BotOrder>(await ordersCol.findOne({ id: req.params.id }))
     await ordersCol.updateOne(
       { id: req.params.id },
       { $set: { status: parsed.data.status, updatedAt: new Date().toISOString() } }
     )
+    if (
+      existing?.conversationId &&
+      (parsed.data.status === 'CANCELLED' || parsed.data.status === 'CONFIRMED')
+    ) {
+      const convsCol = await getBotCollection('conversations')
+      await convsCol.updateOne(
+        { id: existing.conversationId },
+        { $set: { hasOrderAction: false, pendingOrderId: null } }
+      )
+    }
     return res.json(cleanMongoDoc(await ordersCol.findOne({ id: req.params.id })))
   } catch (err) {
     return next(err)

@@ -53,8 +53,14 @@ export const followUpsService = {
     if (customer.optedOut || TERMINAL_STATUSES.includes(lead.status)) return null
 
     const sentCount = await jobsCol.countDocuments({ leadId: params.leadId, status: 'SENT' })
-    const globalMax = settings?.maxFollowupAttempts ?? 3
-    if (sentCount >= Math.min(rule.maxAttempts, globalMax)) return null
+    const msgsCol = await getBotCollection('messages')
+    const inboundCount = await msgsCol.countDocuments({
+      conversationId: params.conversationId,
+      direction: 'INBOUND'
+    })
+    // If customer only sent 1 message (e.g. single ad click & never replied) -> STRICTLY MAX 1 follow-up!
+    const maxForThisCustomer = inboundCount <= 1 ? 1 : Math.min(rule.maxAttempts, settings?.maxFollowupAttempts ?? 2)
+    if (sentCount >= maxForThisCustomer) return null
 
     await this.cancelActiveForConversation(
       params.conversationId,
@@ -173,12 +179,11 @@ export const followUpsService = {
 
     let finalText =
       job.messageContent ||
-      (
-        rule?.messageTemplate ||
-        'Hi {{customer_name}}! Let us know if we can help you with {{product_name}}.'
-      )
-        .replace(/\{\{customer_name\}\}/g, customerName)
-        .replace(/\{\{product_name\}\}/g, productName)
+      rule?.messageTemplate ||
+      "Hi! Just a quick note from CeyRaa — we have limited stock left. If you're planning to buy, hurry before it sells out! 💛"
+    finalText = finalText
+      .replace(/\{\{customer_name\}\}/g, customerName)
+      .replace(/\{\{product_name\}\}/g, productName)
 
     const templateName = job.waTemplateName || rule?.waTemplateName || null
     let usedWaTemplate = false
