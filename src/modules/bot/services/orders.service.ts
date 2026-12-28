@@ -171,6 +171,13 @@ export const botOrdersService = {
           { $set: { status: 'ORDER_CONFIRMED', convertedAt: now, updatedAt: now } }
         )
       }
+      if (existing.conversationId) {
+        const convsCol = await getBotCollection('conversations')
+        await convsCol.updateOne(
+          { id: existing.conversationId },
+          { $set: { hasOrderAction: false, pendingOrderId: null, updatedAt: now } }
+        )
+      }
       const updated = cleanMongoDoc<BotOrder>(await ordersCol.findOne({ id: orderId }))!
       return { order: updated, success: true }
     }
@@ -187,5 +194,118 @@ export const botOrdersService = {
     )
     const failed = cleanMongoDoc<BotOrder>(await ordersCol.findOne({ id: orderId }))!
     return { order: failed, success: false, error: res.error }
+  },
+
+  // Upsert a Pending Confirmation order captured by AI (held for admin review before committing stock!)
+  async upsertPendingOrderFromChat(input: {
+    existingPendingOrderId?: string | null
+    customerId: string
+    leadId?: string | null
+    conversationId: string
+    customerName: string
+    phone1: string
+    phone2?: string | null
+    deliveryAddress: string
+    notes?: string | null
+    items: BotOrderItem[]
+    deliveryCost?: number
+  }): Promise<{ order: BotOrder; isNew: boolean }> {
+    const [ordersCol, leadsCol, jobsCol, convsCol] = await Promise.all([
+      getBotCollection('orders'),
+      getBotCollection('leads'),
+      getBotCollection('followUpJobs'),
+      getBotCollection('conversations')
+    ])
+
+    const policies = await catalogService.getPolicies()
+    const deliveryCost = input.deliveryCost ?? policies.defaultDeliveryCost
+    const itemsTotal = input.items.reduce(
+      (sum, it) => sum + Number(it.price) * Number(it.quantity),
+      0
+    )
+    const totalAmount = itemsTotal + deliveryCost
+    const totalPayable = totalAmount
+    const now = new Date().toISOString()
+
+    let existing: BotOrder | null = null
+    if (input.existingPendingOrderId) {
+      existing = cleanMongoDoc<BotOrder>(
+        await ordersCol.findOne({
+          id: input.existingPendingOrderId,
+          status: 'PENDING_CONFIRMATION'
+        })
+      )
+    }
+
+    let order: BotOrder
+    let isNew = false
+
+    if (existing) {
+      await ordersCol.updateOne(
+        { id: existing.id },
+        {
+          $set: {
+            customerName: input.customerName || existing.customerName,
+            phone1: input.phone1 || existing.phone1,
+            phone2: input.phone2 ?? existing.phone2,
+            deliveryAddress: input.deliveryAddress || existing.deliveryAddress,
+            notes: input.notes ?? existing.notes,
+            items: input.items,
+            deliveryCost,
+            totalAmount,
+            totalPayable,
+            updatedAt: now
+          }
+        }
+      )
+      order = cleanMongoDoc<BotOrder>(await ordersCol.findOne({ id: existing.id }))!
+    } else {
+      isNew = true
+      order = {
+        id: generateId('bord'),
+        orderNumber: generateOrderNumber(),
+        externalOrderId: null,
+        leadId: input.leadId || null,
+        customerId: input.customerId,
+        conversationId: input.conversationId,
+        status: 'PENDING_CONFIRMATION',
+        customerName: input.customerName,
+        phone1: input.phone1,
+        phone2: input.phone2 || null,
+        deliveryAddress: input.deliveryAddress,
+        notes: input.notes || null,
+        items: input.items,
+        deliveryCost,
+        isAlreadyPaid: false,
+        totalAmount,
+        totalPayable,
+        syncedToBackend: false,
+        syncError: null,
+        syncedAt: null,
+        createdByType: 'AI',
+        createdByUserId: null,
+        createdAt: now,
+        updatedAt: now
+      }
+      await ordersCol.insertOne(order)
+    }
+
+    await convsCol.updateOne(
+      { id: input.conversationId },
+      { $set: { hasOrderAction: true, pendingOrderId: order.id, updatedAt: now } }
+    )
+
+    if (input.leadId) {
+      await leadsCol.updateOne(
+        { id: input.leadId },
+        { $set: { status: 'ORDER_PENDING', priority: 'URGENT', intentScore: 90, updatedAt: now } }
+      )
+      await jobsCol.updateMany(
+        { leadId: input.leadId, status: { $in: ['SCHEDULED', 'PAUSED'] } },
+        { $set: { status: 'CANCELLED', cancelReason: 'Order pending review', updatedAt: now } }
+      )
+    }
+
+    return { order, isNew }
   }
 }

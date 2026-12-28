@@ -33,6 +33,8 @@ export interface MediaAction {
 export interface AiAgentDecision {
   replyText: string
   shouldStaySilent: boolean
+  isQuietIgnore?: boolean
+  contactType?: 'BUYER' | 'SUPPLIER_OR_VENDOR' | 'INTERNAL_OR_PERSONAL' | 'UNKNOWN_NON_BUYER'
   silenceReason?: string
   detectedLanguage: string
   detectedIntent: string
@@ -113,6 +115,20 @@ function asksForOtherColors(text: string): boolean {
   return /(wena\s*colou?rs?|twa\s*colou?rs?|thawa\s*colou?rs?|other\s*colou?rs?|more\s*colou?rs?|another\s*colou?r|available\s*colou?rs?|mona\s*pata|wena\s*pata)/i.test(
     text
   )
+}
+
+function asksForSizeChart(text: string): boolean {
+  return /(size\s*chart|size\s*guide|measurement|measurements|size\s*eka\s*balanna|size\s*details|size\s*table|chart\s*eka)/i.test(
+    text
+  )
+}
+
+// Fast detector for fabric suppliers, sewing/tailoring workshops, label makers, bulk/wholesale vendors
+function detectSupplierOrManufacturingSignal(text: string): string | null {
+  const match = text.match(
+    /\b(fabric|fabrics|yards?|meters?|metres?|kgs?|pattern\s*making|pattern|cutting|sewing|stitching|garment\s*factory|factory|tailor|tailoring|gathering|elastic|buttons?|zippers?|thread|overlock|woven\s*tags?|hang\s*tags?|labels?|bulk\s*order|wholesale|supplier|suppliers|advance\s*payment|advance|invoice|quotation|quote|redda|redi|mahanna|mahana|kapanna|kapanawa|kuli|bale|rolls?|gsm|lining|interlining|piping|smocking|polybags?|embroidery|sample\s*making|production)\b/i
+  )
+  return match ? match[0] : null
 }
 
 function detectCategoryQuery(text: string): string | null {
@@ -277,6 +293,7 @@ export const aiSalesAgent = {
     const sizesMentioned = extractSizeTokens(params.latestUserMessage)
     const wantsNewDesigns = asksForNewDesigns(params.latestUserMessage)
     const wantsOtherColors = asksForOtherColors(params.latestUserMessage)
+    const wantsSizeChart = asksForSizeChart(params.latestUserMessage)
     const categoryQuery = detectCategoryQuery(params.latestUserMessage)
     const isCasualGreeting =
       isSimpleGreetingOrCasual(params.latestUserMessage) &&
@@ -336,17 +353,41 @@ export const aiSalesAgent = {
         }
       : null
 
-    // 3. Plain casual greeting with no ad & no image -> stay silent for human
-    if (
-      isCasualGreeting &&
-      !resolvedAd &&
-      !params.referral &&
-      !params.inboundImage
-    ) {
+    // 3. Plain "Hi" / greeting with NO ad mapping & NO image -> send a VERY SHORT CeyRaa welcome!
+    // (For casual acknowledgements like "ok/thanks" after a thread exists, stay silent!)
+    const isPureHi = /^(hi+|hello+|hey+|hii+|ayubowan|good\s*(morning|afternoon|evening)|හායි|ආයුබෝවන්)[\s!?.,]*$/i.test(
+      params.latestUserMessage.trim()
+    )
+    if (isCasualGreeting && !resolvedAd && !params.referral && !params.inboundImage) {
+      if (isPureHi && params.conversationHistory.length <= 1) {
+        return {
+          replyText:
+            'Hi! Welcome to *CeyRaa Clothing* 💛 How can we help you today? Send us a screenshot/photo or name of the dress you like!',
+          shouldStaySilent: false,
+          detectedLanguage: language,
+          detectedIntent: 'greeting',
+          intentScore: 10,
+          suggestedLeadStatus: 'NEW_LEAD',
+          extractedPreferences: { sizes: [], colors: [], interestedDesignCodes: [] },
+          mediaActions: [],
+          orderDraftUpdate: null,
+          followupTrigger: null, // No follow-up on plain Hi!
+          shouldEscalate: false,
+          confidence: 0.95,
+          toolCalls,
+          providerUsed: 'MOCK',
+          modelUsed: 'greeting-fastpath',
+          promptTokens: 0,
+          completionTokens: 0,
+          latencyMs: Date.now() - started,
+          groundedProducts: [],
+          resolvedAdMapping: null
+        }
+      }
       return {
         replyText: '',
         shouldStaySilent: true,
-        silenceReason: 'Plain greeting / casual message without ad mapping — left for human handling',
+        silenceReason: 'Casual acknowledgement / short message — no AI reply needed',
         detectedLanguage: language,
         detectedIntent: 'casual_greeting',
         intentScore: 10,
@@ -360,6 +401,40 @@ export const aiSalesAgent = {
         toolCalls,
         providerUsed: 'MOCK',
         modelUsed: 'silence-guard',
+        promptTokens: 0,
+        completionTokens: 0,
+        latencyMs: Date.now() - started,
+        groundedProducts: [],
+        resolvedAdMapping: null
+      }
+    }
+
+    // 3b. FAST SUPPLIER / VENDOR / MANUFACTURING GUARD (when NOT coming from a paid FB/IG Ad!)
+    // Silently ignore fabric suppliers, tailors, label makers, bulk/pattern/advance talks — zero AI reply & zero alert spam!
+    const supplierSignal =
+      !resolvedAd && !params.referral
+        ? detectSupplierOrManufacturingSignal(params.latestUserMessage)
+        : null
+    if (supplierSignal) {
+      return {
+        replyText: '',
+        shouldStaySilent: true,
+        isQuietIgnore: true,
+        contactType: 'SUPPLIER_OR_VENDOR',
+        silenceReason: `Supplier / production chat detected ("${supplierSignal}") — ignored by AI`,
+        detectedLanguage: language,
+        detectedIntent: 'supplier_or_non_buyer',
+        intentScore: 0,
+        suggestedLeadStatus: 'NO_RESPONSE',
+        extractedPreferences: { sizes: [], colors: [], interestedDesignCodes: [] },
+        mediaActions: [],
+        orderDraftUpdate: null,
+        followupTrigger: null,
+        shouldEscalate: false,
+        confidence: 0.95,
+        toolCalls,
+        providerUsed: 'MOCK',
+        modelUsed: 'supplier-guard',
         promptTokens: 0,
         completionTokens: 0,
         latencyMs: Date.now() - started,
@@ -539,19 +614,51 @@ export const aiSalesAgent = {
     const groundedProducts = Array.from(groundedMap.values())
     const allowedMediaUrls = collectAllowedMediaUrls(groundedProducts)
 
+    // Load per-dress delivery/discount/multi-buy offers from Ad/Dress Mapper for all grounded designs!
+    const allActiveMappings = cleanMongoDocs<BotAdProductMapping>(
+      await adMappingsCol.find({ isActive: true }).toArray()
+    )
+    const offerLines: string[] = []
+    for (const p of groundedProducts) {
+      const m = allActiveMappings.find(
+        (x) => x.primaryDesignId === p.id || x.primaryDesignCode.toUpperCase() === p.code.toUpperCase()
+      )
+      if (m && (m.freeDelivery || m.discountText || m.multiBuyOfferText || m.promoNotes)) {
+        offerLines.push(
+          `- ${p.name} (${p.code}): Delivery=${m.freeDelivery ? 'FREE DELIVERY (LKR 0)' : 'LKR 450'}${m.discountText ? ` | Discount: ${m.discountText}` : ''}${m.multiBuyOfferText ? ` | Multi-buy Offer: ${m.multiBuyOfferText}` : ''}${m.promoNotes ? ` | Promo: ${m.promoNotes}` : ''}`
+        )
+      }
+    }
+
+    // Identify CURRENT FOCUS PRODUCT so AI never confuses two dresses when customer switches!
+    const explicitCurrentCodes = extractDesignCodes(params.latestUserMessage)
+    const currentFocusProduct =
+      repliedProduct ||
+      (explicitCurrentCodes[0]
+        ? groundedProducts.find((p) => p.code.toUpperCase() === explicitCurrentCodes[0]) || null
+        : null) ||
+      (resolvedAd?.primaryProduct && params.conversationHistory.length <= 2
+        ? resolvedAd.primaryProduct
+        : null)
+
     // 5. Build production prompt for Gemini 3 Flash
     const kbContext = kbEntries.map((k) => `[${k.category}] ${k.title}: ${k.content}`).join('\n')
     const adContext = resolvedAd
       ? `MAPPED AD / POST PRODUCT:
 - Mapping: ${resolvedAd.mapping.name} (Matched by ${resolvedAd.matchedBy})
-- Primary Product: ${resolvedAd.mapping.primaryDesignName} (${resolvedAd.mapping.primaryDesignCode})`
+- Primary Product: ${resolvedAd.mapping.primaryDesignName} (${resolvedAd.mapping.primaryDesignCode})
+- Delivery: ${resolvedAd.mapping.freeDelivery ? 'FREE DELIVERY (LKR 0)' : 'Standard LKR 450'}
+${resolvedAd.mapping.discountText ? `- Discount: ${resolvedAd.mapping.discountText}` : ''}
+${resolvedAd.mapping.multiBuyOfferText ? `- Multi-Buy Offer: ${resolvedAd.mapping.multiBuyOfferText}` : ''}`
       : 'NO AD MAPPING MATCHED.'
 
     const repliedContextBlock = params.repliedToContext?.preview
       ? `QUOTED REPLY CONTEXT (IMPORTANT! Customer swiped-replied directly to this earlier message):
 - Quoted Message: "${params.repliedToContext.preview}"
 ${repliedProduct ? `- EXACT TARGET PRODUCT: ${repliedProduct.name} (${repliedProduct.code}) — Answer specifically about THIS product!` : ''}`
-      : 'Customer did NOT quote/reply to a specific earlier message.'
+      : currentFocusProduct
+        ? `CURRENT FOCUS PRODUCT: ${currentFocusProduct.name} (${currentFocusProduct.code}). Keep focus STRICTLY on the dress the customer is asking about now — do NOT confuse details from another earlier dress!`
+        : 'Customer did NOT quote a specific message. Check carefully which dress their latest message refers to; if genuinely ambiguous across multiple dresses, clarify briefly or set shouldStaySilent: true.'
 
     const systemPrompt = `${settings?.systemPrompt || 'You are the CeyRaa WhatsApp AI sales representative.'}
 
@@ -563,35 +670,50 @@ SINGLISH / SRI LANKAN FASHION SHORTHAND GUIDE:
 - "me top eka kiyada" / "meke gana" = how much is this top/dress?
 
 STRICT PRODUCTION RULES:
-1. CLARIFY INSTEAD OF SILENCE WHEN MULTIPLE DRESSES WERE JUST SHOWN:
-   - If the customer asks a real buying/stock/size/quantity question (e.g. "Small wlin 4k one.. tynwada" or "M size thiyenawada") right after multiple products were shown in chat AND they didn't specify which design -> DO NOT stay silent!
-   - Warmly ask a short clarifying question in their language listing the recently shown designs by name & code (e.g. "Sure dear! Mona design ekenda Small size 4k balanne — Keyhole Mandarin-Collar Top (ET001) da, Button-Front Collared Mini Dress (DR003) da? Photo ekata reply karanna hari code eka ewanna, mama danma stock balala kiyannam!").
-2. OTHER COLORS REQUESTS ("Wena colors?", "Meke twa colors tynwda"):
+0. BUYER VS SUPPLIER / INTERNAL / UNKNOWN CONTEXT FILTER (HIGHEST PRIORITY!):
+   - This same WhatsApp number is ALSO used to talk with fabric suppliers, tailors, garment factories, label makers, bulk/wholesale vendors, and internal team/personal contacts!
+   - ALWAYS classify "contactType":
+     * "BUYER": A retail customer clearly browsing/asking to buy from CeyRaa's finished dress collection (or arriving from an Ad).
+     * "SUPPLIER_OR_VENDOR": Fabric sellers, sewing/garment workshops, tailors, label/button/elastic/packaging vendors, pattern makers, bulk production/wholesale talks, sample making, or advance/invoice discussions (even if they send dress/fabric photos!).
+     * "INTERNAL_OR_PERSONAL": Owner, staff, courier coordinator, or personal/internal chat.
+     * "UNKNOWN_NON_BUYER": Anything unrelated to buying CeyRaa's finished dresses, or an unknown context with no retail buying intent.
+   - If contactType is NOT "BUYER" (and NOT a Click-to-WhatsApp Ad click) -> IMMEDIATELY set "shouldStaySilent": true, "isQuietIgnore": true, "replyText": "", "intentScore": 0! NEVER reply to suppliers, vendors, internal staff, or unknown non-buying chats!
+1. MULTI-DRESS ACCURACY & ZERO CONFUSION:
+   - Customers often browse multiple dresses in one chat. ALWAYS match their LATEST question to the EXACT right dress code! Never mix prices, colors, sizes, or size charts between two different dresses.
+   - If you are confused or cannot understand what the customer is asking -> SET "shouldStaySilent": true and "replyText": "" so a human team member handles it cleanly!
+2. CLARIFY WHEN MULTIPLE DRESSES WERE JUST SHOWN:
+   - If the customer asks a clear size/quantity/stock question right after multiple products were shown without saying which one -> warmly ask which design they mean (listing the recently shown names & codes).
+3. OTHER COLORS REQUESTS ("Wena colors?", "Meke twa colors tynwda"):
    - Check EVERY color variant of the target product in LIVE CEYRAA INVENTORY — NEVER skip any color!
-   - List ALL available colors (total count & every color name with its in-stock sizes).
-   - ALWAYS include 1 Main image URL per color from "Actual CeyRaa Product Image URLs" in "mediaActions" for EVERY color (e.g. if 4 colors exist, include all 4 colors' Main photos — do not send 3 photos of the same color and skip another!).
-   - NEVER say robotic system phrases like "Quoted message eke thiyena" — speak naturally like a boutique stylist ("Keyhole Mandarin-Collar Top (ET001) eke...").
-3. CUSTOMER PHOTO / SCREENSHOT MATCHING:
-   - You are given the customer's photo AND labeled real CEYRAA CATALOG ITEM reference thumbnails.
-   - Visually compare garment silhouette, neckline, buttons, sleeves, pattern, fabric, and color!
-   - If it clearly matches one of the CEYRAA CATALOG ITEM thumbnails, identify it by exact Name & Code, share its exact price, available colors, in-stock sizes, and answer their question (and send other color photos if they asked for colors)!
-   - ONLY set "shouldStaySilent": true if the photo genuinely does NOT match any CeyRaa item or is too blurry/ambiguous.
-4. QUOTED REPLIES:
-   - If QUOTED REPLY CONTEXT names an EXACT TARGET PRODUCT, answer ONLY about that exact product!
-5. HUMAN CONTINUATION:
-   - Continue smoothly from any "[Human Agent]:" messages in history. Never repeat earlier intros.
-6. WHEN TO STAY SILENT ("shouldStaySilent": true):
-   - ONLY stay silent when: (a) pure casual/unrelated chat, (b) customer photo doesn't match any CeyRaa product, or (c) question requires info not in inventory/policies (e.g., custom tailoring, dispute, refund).
-7. ACCURATE INTENT SCORING:
-   - Plain greeting / accidental click: 10 (NEW_LEAD)
-   - New designs / browsing: 30-40 (INTERESTED)
-   - Asking specific price, colors, stock, quantity (e.g. "4k one"): 60-75 (INTERESTED / QUALIFIED)
-   - Ready to order / sharing delivery details: 85-95 (QUALIFIED / ORDER_PENDING)
+   - List ALL available colors with their in-stock sizes and include 1 Main image URL per color in "mediaActions".
+   - NEVER use robotic phrases like "Quoted message eke thiyena".
+4. SIZE CHARTS (CRITICAL):
+   - Whenever the customer asks for a size chart / measurements / size guide -> ALWAYS include that product's exact "Size Chart Image URL" in "mediaActions" with type "SIZE_CHART" (if present in LIVE CEYRAA INVENTORY), and share any "Size Chart Text"!
+5. DELIVERY, COD & OFFERS:
+   - Delivery time: within 3 working days islandwide across Sri Lanka.
+   - Payment: Cash on Delivery (COD) accepted!
+   - Delivery fee: LKR 450 standard, OR FREE DELIVERY (LKR 0) if listed under PER-DRESS OFFERS below! Mention any active discount or multi-buy offer for that dress.
+6. CONVERTED ORDER CAPTURE (CRITICAL!):
+   - The MOMENT a customer says they want a specific dress + color + size (e.g. "I need Black M", "meka Pink S ekak ewanna", "book 1 M in Baby Blue"):
+     - Populate "orderDraftUpdate" with exact designId, designCode, designName, categoryId, categoryName, color, size, quantity, unitPrice, AND set "orderCommittedByCustomer": true!
+     - Reply simply and directly asking for their delivery details so we can send the package:
+       1. Full Name
+       2. Delivery Address
+       3. Phone Number (and optional 2nd number)
+     - Mention COD total (dress price + delivery fee or Free Delivery, arrives within 3 working days).
+   - Once they provide Name + Address + Phone -> populate customerName, deliveryAddress, phone1, phone2 in "orderDraftUpdate" and set "readyToSubmit": true! Tell them their order is saved and our team will review & confirm shortly (NEVER lie that stock/order is already confirmed before our team checks!).
+7. SMART FOLLOW-UPS:
+   - Set "followupTrigger" ONLY if the customer showed real buying intent (asked price, colors, size chart, COD cost, stock, or clicked an ad). Set null on casual chats.
+8. CUSTOMER PHOTO / SCREENSHOT MATCHING:
+   - Compare the customer's photo against the labeled CEYRAA CATALOG ITEM reference thumbnails. Only identify if clearly matching; otherwise set "shouldStaySilent": true.
 
 BRAND: ${settings?.brandName || 'CeyRaa'} | TONE: ${settings?.responseTone || 'friendly-professional'}
 CUSTOMER: ${params.customerName || 'Unknown'} (${params.customerPhone || 'Unknown'}) | LANGUAGE: ${language}
-DELIVERY POLICY: ${policies.deliveryPolicy} (Default Delivery Cost: LKR ${policies.defaultDeliveryCost})
+DELIVERY POLICY: ${policies.deliveryPolicy} (Default Delivery: LKR ${policies.defaultDeliveryCost}, within 3 working days, COD available)
 RETURN POLICY: ${policies.returnPolicy}
+
+PER-DRESS DELIVERY & PROMO OFFERS (FROM DRESS MAPPER):
+${offerLines.length > 0 ? offerLines.join('\n') : 'No special free-delivery/bundle overrides — standard LKR 450 delivery applies.'}
 
 KNOWLEDGE BASE:
 ${kbContext || 'None'}
@@ -609,16 +731,18 @@ ${params.existingOrderDraft ? JSON.stringify(params.existingOrderDraft) : 'None'
 
 Return ONLY valid JSON:
 {
+  "contactType": "BUYER | SUPPLIER_OR_VENDOR | INTERNAL_OR_PERSONAL | UNKNOWN_NON_BUYER",
+  "isQuietIgnore": false,
   "shouldStaySilent": false,
   "silenceReason": null,
   "replyText": "Exact, warm, concise WhatsApp reply in customer's language (empty string if shouldStaySilent is true).",
   "detectedLanguage": "en | si | singlish | ta",
-  "detectedIntent": "clarify_product | color_check | size_stock_check | photo_match | new_designs | product_inquiry | price_inquiry | delivery_policy | order_intent | unclear_needs_human",
+  "detectedIntent": "clarify_product | color_check | size_chart | size_stock_check | photo_match | new_designs | product_inquiry | price_inquiry | delivery_policy | order_intent | unclear_needs_human",
   "intentScore": 10,
   "suggestedLeadStatus": "NEW_LEAD | INTERESTED | QUALIFIED | CONSIDERING | FOLLOW_UP_REQUIRED | ORDER_PENDING | LOST",
   "extractedPreferences": { "sizes": [], "colors": [], "interestedDesignCodes": [] },
   "mediaActions": [{ "type": "IMAGE | SIZE_CHART | VIDEO", "url": "EXACT URL from LIVE CEYRAA INVENTORY above", "caption": "Product Name (CODE) - Color", "designCode": "CODE" }],
-  "orderDraftUpdate": null or { "customerName": "", "phone1": "", "phone2": "", "deliveryAddress": "", "notes": "", "designId": "", "designCode": "", "designName": "", "categoryId": "", "categoryName": "", "color": "", "size": "", "quantity": 1, "unitPrice": 0, "readyToSubmit": false },
+  "orderDraftUpdate": null or { "customerName": "", "phone1": "", "phone2": "", "deliveryAddress": "", "notes": "", "designId": "", "designCode": "", "designName": "", "categoryId": "", "categoryName": "", "color": "", "size": "", "quantity": 1, "unitPrice": 0, "orderCommittedByCustomer": false, "readyToSubmit": false },
   "followupTrigger": null | "NO_REPLY_AFTER_SIZE_CHART" | "NO_REPLY_AFTER_PHOTOS" | "INTERESTED_NO_ORDER" | "INCOMPLETE_ORDER",
   "shouldEscalate": false,
   "escalationReason": null,
@@ -646,8 +770,19 @@ Return ONLY valid JSON:
     if (llmRes?.rawText) {
       const parsed = safeParseJsonObject(llmRes.rawText)
       if (parsed && typeof parsed === 'object') {
+        const contactType: AiAgentDecision['contactType'] = [
+          'BUYER',
+          'SUPPLIER_OR_VENDOR',
+          'INTERNAL_OR_PERSONAL',
+          'UNKNOWN_NON_BUYER'
+        ].includes(parsed.contactType)
+          ? parsed.contactType
+          : 'BUYER'
+        const isQuietIgnore =
+          Boolean(parsed.isQuietIgnore) || (contactType !== 'BUYER' && !resolvedAd && !params.referral)
         const confidence = Number(parsed.confidence ?? 0.8)
         const shouldStaySilent =
+          isQuietIgnore ||
           Boolean(parsed.shouldStaySilent) ||
           !parsed.replyText ||
           !String(parsed.replyText).trim() ||
@@ -659,6 +794,28 @@ Return ONLY valid JSON:
                 .filter((m: any) => m && typeof m.url === 'string' && allowedMediaUrls.has(m.url))
                 .slice(0, 6)
             : []
+
+        // Guarantee exact SIZE CHART image from CeyRaa DB is sent whenever customer asks for size chart!
+        if (!shouldStaySilent && wantsSizeChart) {
+          const targetProd =
+            repliedProduct ||
+            currentFocusProduct ||
+            groundedProducts.find((p) =>
+              (parsed.extractedPreferences?.interestedDesignCodes || []).includes(p.code)
+            ) ||
+            groundedProducts[0]
+          if (
+            targetProd?.sizeChartImageUrl &&
+            !safeMedia.some((m) => m.url === targetProd.sizeChartImageUrl)
+          ) {
+            safeMedia.unshift({
+              type: 'SIZE_CHART',
+              url: targetProd.sizeChartImageUrl,
+              caption: `${targetProd.name} (${targetProd.code}) - Size Chart`,
+              designCode: targetProd.code
+            })
+          }
+        }
 
         // Guarantee 1 photo PER COLOR is attached if customer asked for colors on a known product!
         if (!shouldStaySilent && wantsOtherColors && safeMedia.length === 0) {
@@ -697,8 +854,13 @@ Return ONLY valid JSON:
         return {
           replyText: shouldStaySilent ? '' : String(parsed.replyText).trim(),
           shouldStaySilent,
+          isQuietIgnore,
+          contactType,
           silenceReason: shouldStaySilent
-            ? parsed.silenceReason || `Low confidence (${confidence.toFixed(2)}) — awaiting human`
+            ? parsed.silenceReason ||
+              (isQuietIgnore
+                ? `Non-buyer (${contactType}) — quietly ignored`
+                : `Low confidence (${confidence.toFixed(2)}) — awaiting human`)
             : undefined,
           detectedLanguage: parsed.detectedLanguage || language,
           detectedIntent: parsed.detectedIntent || 'unclear_needs_human',

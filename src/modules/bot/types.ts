@@ -97,6 +97,7 @@ export interface BotCustomer {
   preferredLanguage: string
   preferredSizes: string[]
   preferredColors: string[]
+  isSupplierOrInternal?: boolean
   optedOut: boolean
   optedOutAt?: string | null
   firstContactAt: string
@@ -120,6 +121,9 @@ export interface BotAdProductMapping {
   primaryDesignCode: string
   primaryDesignName: string
   secondaryDesignIds: string[]
+  freeDelivery?: boolean
+  discountText?: string | null
+  multiBuyOfferText?: string | null
   customGreeting?: string | null
   promoNotes?: string | null
   defaultFollowupRuleId?: string | null
@@ -198,6 +202,8 @@ export interface BotConversation {
   aiEnabled: boolean
   aiLockedOff?: boolean
   needsHumanAttention?: boolean
+  hasOrderAction?: boolean
+  pendingOrderId?: string | null
   lastHumanReplyAt?: string | null
   aiPausedAt?: string | null
   aiPausedById?: string | null
@@ -370,6 +376,7 @@ export interface BotAiSettings {
   afterHoursMessage?: string | null
   leadQualificationRules: Record<string, any>
   escalationKeywords: string[]
+  ignoredPhones?: string[]
   escalationConditions: Record<string, any>
   handoverMessage: string
   deliveryPolicyText: string
@@ -416,4 +423,17 @@ export interface BotAuditLog {
   details?: Record<string, any> | null
   ipAddress?: string | null
   createdAt: string
+}
+
+export interface BotPushSubscription {
+  id: string
+  userId: string
+  endpoint: string
+  keys: {
+    p256dh: string
+    auth: string
+  }
+  userAgent?: string | null
+  createdAt: string
+  updatedAt: string
 }

@@ -16,6 +16,7 @@ import { resolveAdProductMapping } from './ad-mappings.service'
 import { aiSalesAgent } from './ai-agent.service'
 import { followUpsService } from './followups.service'
 import { botOrdersService } from './orders.service'
+import { pushService } from './push.service'
 import { whatsappClient } from './whatsapp.client'
 import {
   ParsedHumanEchoMessage,
@@ -26,6 +27,18 @@ import {
 
 const OPT_OUT_REGEX = /^(stop|unsubscribe|opt\s*out|cancel\s*messages|no\s*more\s*messages)$/i
 const HUMAN_ACTIVE_COOLDOWN_MS = 10 * 60 * 1000 // 10 min step-back window while human is actively chatting
+
+function normalizePhoneLast9(phone: string): string {
+  const digits = phone.replace(/[^0-9]/g, '')
+  return digits.length >= 9 ? digits.slice(-9) : digits
+}
+
+function isPhoneInIgnoredList(phone: string, ignoredPhones?: string[]): boolean {
+  if (!ignoredPhones || ignoredPhones.length === 0) return false
+  const target = normalizePhoneLast9(phone)
+  if (!target) return false
+  return ignoredPhones.some((p) => normalizePhoneLast9(p) === target)
+}
 
 function mergeUnique(existing: string[], incoming: string[]): string[] {
   return Array.from(new Set([...(existing || []), ...(incoming || [])].filter(Boolean)))
@@ -422,7 +435,7 @@ export const whatsappOrchestrator = {
       return true
     }
 
-    // Load history (explicitly marking human replies so AI continues seamlessly from them!)
+    // Load settings + history (explicitly marking human replies so AI continues seamlessly from them!)
     const [settings, recentMessages] = await Promise.all([
       settingsCol.findOne({ id: 'default' }).then((d) => cleanMongoDoc<BotAiSettings>(d)),
       msgsCol
@@ -432,6 +445,29 @@ export const whatsappOrchestrator = {
         .toArray()
         .then((docs) => cleanMongoDocs<BotMessage>(docs))
     ])
+
+    // 8b. SUPPLIER / INTERNAL TEAM IGNORE LIST:
+    // If contact is marked as Supplier/Internal OR listed in Settings.ignoredPhones:
+    //   - Bypass ONLY if they came from a paid Click-to-WhatsApp Ad!
+    //   - Otherwise silently ignore (no AI reply, no amber alert, no push notification)!
+    const cameFromPaidAd = Boolean(parsed.referral || resolvedAd)
+    const isIgnoredContact =
+      Boolean(customer.isSupplierOrInternal) ||
+      isPhoneInIgnoredList(customer.phone, settings?.ignoredPhones)
+
+    if (isIgnoredContact && !cameFromPaidAd) {
+      await convsCol.updateOne(
+        { id: conversation.id },
+        {
+          $set: {
+            handlerMode: 'HUMAN',
+            needsHumanAttention: false,
+            updatedAt: new Date().toISOString()
+          }
+        }
+      )
+      return true
+    }
 
     const history = recentMessages
       .filter((m) => m.id !== inboundMsg.id && m.content)
@@ -570,15 +606,16 @@ export const whatsappOrchestrator = {
       }
     )
 
-    // 9. SMART SILENCE: If AI isn't confident or it's a vague/casual chat, DO NOT send a bad reply — hold for human!
-    if (decision.shouldStaySilent || !decision.replyText.trim()) {
+    // 9a. QUIET IGNORE (Supplier / Vendor / Internal / Unknown Non-Buyer):
+    // Stay 100% silent — NO WhatsApp reply, NO amber alert, NO push notification spam!
+    if (decision.isQuietIgnore) {
       await convsCol.updateOne(
         { id: conversation.id },
         {
           $set: {
-            status: 'PENDING_HUMAN',
-            needsHumanAttention: true,
-            escalationReason: decision.silenceReason || decision.escalationReason || 'Needs human answer',
+            handlerMode: 'HUMAN',
+            needsHumanAttention: false,
+            escalationReason: decision.silenceReason || 'Ignored (Supplier / Non-buyer)',
             updatedAt: replyTime
           }
         }
@@ -586,57 +623,117 @@ export const whatsappOrchestrator = {
       return true
     }
 
-    // 10. Handle validated Order Creation directly into CeyRaa
-    let replyText = decision.replyText
-    let nextOrderDraft: OrderDraft | null = decision.orderDraftUpdate
-      ? { ...(conversation.pendingOrderDraft || {}), ...decision.orderDraftUpdate }
-      : conversation.pendingOrderDraft || null
+    // 9b. SMART SILENCE (Real Buyer, but AI isn't confident or confused):
+    // Stay silent, flag AMBER & push notify admin!
+    if (decision.shouldStaySilent || !decision.replyText.trim()) {
+      const reason = decision.silenceReason || decision.escalationReason || 'Needs human answer'
+      await convsCol.updateOne(
+        { id: conversation.id },
+        {
+          $set: {
+            status: 'PENDING_HUMAN',
+            needsHumanAttention: true,
+            escalationReason: reason,
+            updatedAt: replyTime
+          }
+        }
+      )
+      await pushService
+        .notifyAllAdmins({
+          title: `🟠 Human Action Needed · ${customer.name || customer.phone}`,
+          body: `${inboundMsg.content?.slice(0, 90) || 'Customer message'} (${reason})`,
+          url: '/inbox',
+          tag: `human-${conversation.id}`,
+          priority: 'human'
+        })
+        .catch(() => undefined)
+      return true
+    }
 
-    if (
-      nextOrderDraft?.readyToSubmit &&
-      nextOrderDraft.customerName &&
-      nextOrderDraft.phone1 &&
-      nextOrderDraft.deliveryAddress &&
-      nextOrderDraft.designId &&
-      nextOrderDraft.color &&
-      nextOrderDraft.size &&
-      nextOrderDraft.quantity
-    ) {
+    // 10. CONVERTED ORDER CAPTURE (Held as PENDING_CONFIRMATION in RED for admin review before confirming in CeyRaa!)
+    const replyText = decision.replyText
+    let nextOrderDraft: (OrderDraft & { orderCommittedByCustomer?: boolean }) | null =
+      decision.orderDraftUpdate
+        ? { ...(conversation.pendingOrderDraft || {}), ...(decision.orderDraftUpdate as any) }
+        : (conversation.pendingOrderDraft as any) || null
+
+    let hasOrderAction = Boolean(conversation.hasOrderAction)
+    let pendingOrderId = conversation.pendingOrderId || null
+
+    const hasSelectedVariant = Boolean(
+      nextOrderDraft?.designId && nextOrderDraft?.color && nextOrderDraft?.size
+    )
+    const customerCommittedOrder = Boolean(
+      nextOrderDraft?.orderCommittedByCustomer ||
+        nextOrderDraft?.readyToSubmit ||
+        (hasSelectedVariant && decision.detectedIntent === 'order_intent')
+    )
+
+    if (hasSelectedVariant && customerCommittedOrder && nextOrderDraft) {
       const matchedProd = decision.groundedProducts.find(
         (p) => p.id === nextOrderDraft!.designId || p.code === nextOrderDraft!.designCode
       )
-      const orderRes = await botOrdersService.createOrder({
+
+      // Check per-dress freeDelivery flag from Ad/Dress Mapper
+      const adMapCol = await getBotCollection('adMappings')
+      const matchedMapping = await adMapCol.findOne({
+        isActive: true,
+        $or: [
+          { primaryDesignId: nextOrderDraft.designId },
+          ...(nextOrderDraft.designCode ? [{ primaryDesignCode: nextOrderDraft.designCode }] : [])
+        ]
+      })
+      const deliveryCost = matchedMapping?.freeDelivery ? 0 : undefined
+
+      const { order: savedPending } = await botOrdersService.upsertPendingOrderFromChat({
+        existingPendingOrderId: pendingOrderId,
         customerId: customer.id,
         leadId: lead.id,
         conversationId: conversation.id,
-        customerName: nextOrderDraft.customerName,
-        phone1: nextOrderDraft.phone1,
-        phone2: nextOrderDraft.phone2,
-        deliveryAddress: nextOrderDraft.deliveryAddress,
-        notes: nextOrderDraft.notes,
+        customerName:
+          nextOrderDraft.customerName || customer.name || customer.profileName || 'Awaiting Name',
+        phone1: nextOrderDraft.phone1 || customer.phone,
+        phone2: nextOrderDraft.phone2 || null,
+        deliveryAddress: nextOrderDraft.deliveryAddress || 'Awaiting Delivery Address',
+        notes: nextOrderDraft.notes || null,
+        deliveryCost,
         items: [
           {
             categoryId: nextOrderDraft.categoryId || matchedProd?.categoryId || 'UNKNOWN',
             categoryName: nextOrderDraft.categoryName || matchedProd?.categoryName || 'Garment',
-            designId: nextOrderDraft.designId,
-            designCode: nextOrderDraft.designCode || matchedProd?.code || nextOrderDraft.designId,
+            designId: nextOrderDraft.designId!,
+            designCode: nextOrderDraft.designCode || matchedProd?.code || nextOrderDraft.designId!,
             designName: nextOrderDraft.designName || matchedProd?.name || 'CeyRaa Design',
-            color: nextOrderDraft.color,
-            size: nextOrderDraft.size,
+            color: nextOrderDraft.color!,
+            size: nextOrderDraft.size!,
             quantity: Number(nextOrderDraft.quantity || 1),
             price: Number(nextOrderDraft.unitPrice || matchedProd?.minPrice || 0)
           }
-        ],
-        createdByType: 'AI',
-        commitToCeyRaa: true
+        ]
       })
 
-      if (orderRes.confirmedByBackend && orderRes.order.externalOrderId) {
-        replyText = `${replyText}\n\n✅ Order Confirmed! Reference ID: *${orderRes.order.externalOrderId}* (Total Payable: LKR ${Number(orderRes.order.totalPayable).toLocaleString('en-LK')}). Thank you for shopping with CeyRaa!`
-      } else {
-        replyText = `${replyText}\n\n📝 We saved your order request (*${orderRes.order.orderNumber}*) as *Pending Confirmation*. Our CeyRaa team will verify stock and confirm with you shortly!`
+      hasOrderAction = true
+      pendingOrderId = savedPending.id
+
+      const hasFullAddress = Boolean(
+        nextOrderDraft.customerName && nextOrderDraft.deliveryAddress && nextOrderDraft.phone1
+      )
+
+      await pushService
+        .notifyAllAdmins({
+          title: hasFullAddress
+            ? `🔴 New Order Ready to Confirm · ${savedPending.orderNumber}`
+            : `🔴 Customer Ordered · ${nextOrderDraft.designCode || nextOrderDraft.designName}`,
+          body: `${savedPending.customerName} — ${nextOrderDraft.designName || nextOrderDraft.designCode} (${nextOrderDraft.color}, ${nextOrderDraft.size} × ${nextOrderDraft.quantity || 1}). Tap to review chat!`,
+          url: '/inbox',
+          tag: `order-${savedPending.id}`,
+          priority: 'order'
+        })
+        .catch(() => undefined)
+
+      if (nextOrderDraft.readyToSubmit && hasFullAddress) {
+        nextOrderDraft = null
       }
-      nextOrderDraft = null
     }
 
     // 11. Send WhatsApp reply + actual CeyRaa product images/size charts
@@ -701,6 +798,8 @@ export const whatsappOrchestrator = {
           handlerMode: 'AI',
           aiEnabled: true,
           needsHumanAttention: false,
+          hasOrderAction,
+          pendingOrderId,
           escalationReason: null,
           lastMessageAt: replyTime,
           lastMessagePreview: replyText.slice(0, 120),
@@ -710,7 +809,14 @@ export const whatsappOrchestrator = {
       }
     )
 
-    if (decision.followupTrigger) {
+    // Schedule follow-up ONLY if customer showed buying interest (or clicked a mapped ad) & not already an order!
+    const hasBuyingInterest =
+      !hasOrderAction &&
+      (decision.intentScore >= 40 || Boolean(resolvedAd)) &&
+      decision.detectedIntent !== 'greeting' &&
+      decision.detectedIntent !== 'casual_greeting'
+
+    if (hasBuyingInterest && decision.followupTrigger) {
       await followUpsService.scheduleByTrigger({
         leadId: lead.id,
         conversationId: conversation.id,

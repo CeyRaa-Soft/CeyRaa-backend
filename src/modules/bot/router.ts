@@ -11,6 +11,7 @@ import followupsRouter from './routes/followups'
 import ordersRouter from './routes/orders'
 import analyticsRouter from './routes/analytics'
 import settingsRouter from './routes/settings'
+import notificationsRouter from './routes/notifications'
 
 const router = Router()
 
@@ -35,5 +36,6 @@ router.use('/followups', followupsRouter)
 router.use('/orders', ordersRouter)
 router.use('/analytics', analyticsRouter)
 router.use('/settings', settingsRouter)
+router.use('/notifications', notificationsRouter)
 
 export default router
