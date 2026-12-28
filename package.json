@@ -29,7 +29,7 @@
     "mongodb": "^7.5.0",
     "mongoose": "^8.16.0",
     "multer": "^2.2.0",
-    "web-push": "^4.0.0",
+    "web-push": "^3.6.7",
     "zod": "^4.4.3"
   },
   "devDependencies": {
